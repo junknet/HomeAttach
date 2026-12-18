@@ -178,9 +178,12 @@ pub fn main() !void {
         //             session's whole picture again.
         //   --tail <rows>
         //             mirror only: cap the scrollback a snapshot carries.
+        //   --framed  mirror only: emit length-prefixed binary frames on stdout
+        //             and enable server-side burst coalescing (.SyncFrame).
         var bind_lifetime = false;
         var mirror = false;
         var history_enabled = false;
+        var framed = false;
         var resume_req: ?ipc.ResumeInit = null;
         var tail_rows: u32 = 0;
         var session_name: []const u8 = "";
@@ -193,6 +196,9 @@ pub fn main() !void {
                 mirror = true;
             } else if (std.mem.eql(u8, arg, "--history-pages")) {
                 history_enabled = true;
+            } else if (std.mem.eql(u8, arg, "--framed")) {
+                framed = true;
+                mirror = true;
             } else if (std.mem.eql(u8, arg, "--resume")) {
                 const spec = args.next() orelse return error.ResumeSpecRequired;
                 const sep = std.mem.indexOfScalar(u8, spec, ':') orelse return error.ResumeSpecRequired;
@@ -211,10 +217,13 @@ pub fn main() !void {
             }
         }
         // A cold mirror still wants the cap; carry it on an empty resume request.
-        if (mirror and (tail_rows > 0 or history_enabled) and resume_req == null) {
+        if (mirror and (tail_rows > 0 or history_enabled or framed) and resume_req == null) {
             resume_req = .{ .rows = 0, .cols = 0 };
         }
-        if (resume_req) |*req| req.tail_rows = if (history_enabled and tail_rows == 0) 200 else tail_rows;
+        if (resume_req) |*req| {
+            req.tail_rows = if (history_enabled and tail_rows == 0) 200 else tail_rows;
+            if (framed) req.flags |= ipc.RESUME_FLAG_COALESCE_SYNC;
+        }
 
         var command_args: std.ArrayList([]const u8) = .empty;
         defer command_args.deinit(alloc);
@@ -252,7 +261,7 @@ pub fn main() !void {
             error.OutOfMemory => return err,
         };
         std.log.info("socket path={s}", .{daemon.socket_path});
-        return attach(&daemon, mirror, if (mirror) resume_req else null, history_enabled);
+        return attach(&daemon, mirror, if (mirror) resume_req else null, history_enabled, framed);
     } else if (std.mem.eql(u8, cmd, "run") or std.mem.eql(u8, cmd, "r")) {
         const session_name = args.next() orelse "";
         if (std.mem.eql(u8, session_name, "--help") or std.mem.eql(u8, session_name, "-h")) {
@@ -591,17 +600,23 @@ fn statLine(alloc: std.mem.Allocator, cfg: *Cfg, session_name: []const u8) ![]u8
     defer posix.close(fd);
     try ipc.send(fd, .Stat, "");
 
-    var poll_fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
-    if (try posix.poll(&poll_fds, 1000) == 0) return error.Timeout;
-
     var sb = try ipc.SocketBuffer.init(alloc);
     defer sb.deinit();
-    const n = try sb.read(fd);
-    if (n == 0) return error.ConnectionClosed;
-    while (sb.next()) |msg| {
-        if (msg.header.tag == .Stat) return alloc.dupe(u8, msg.payload);
+
+    const deadline = std.time.milliTimestamp() + 1000;
+    while (true) {
+        const remaining = deadline - std.time.milliTimestamp();
+        if (remaining <= 0) return error.Timeout;
+
+        var poll_fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+        if (try posix.poll(&poll_fds, @intCast(remaining)) == 0) return error.Timeout;
+
+        const n = try sb.read(fd);
+        if (n == 0) return error.ConnectionClosed;
+        while (sb.next()) |msg| {
+            if (msg.header.tag == .Stat) return alloc.dupe(u8, msg.payload);
+        }
     }
-    return error.Unexpected;
 }
 
 /// Query a session daemon for its status line and print it to stdout.
@@ -614,7 +629,7 @@ fn stat(alloc: std.mem.Allocator, cfg: *Cfg, session_name: []const u8) !void {
         },
     };
     defer alloc.free(line);
-    var buf: [256]u8 = undefined;
+    var buf: [512]u8 = undefined;
     var stdout = std.fs.File.stdout().writer(&buf);
     try stdout.interface.print("{s}", .{line});
     try stdout.interface.flush();
@@ -658,6 +673,19 @@ const Client = struct {
     /// Mirror clients receive output and may type, but never own the pty
     /// size, never become leader, and never answer terminal queries.
     is_mirror: bool = false,
+    /// Only clients that subscribed to terminal output (attach/run/legacy tail)
+    /// receive .Output broadcasts; short-lived control probes never do.
+    subscribed_output: bool = false,
+    saw_first_msg: bool = false,
+    connected_at_ms: i64 = 0,
+    coalesce_sync: bool = false,
+    coalesce_history: bool = false,
+    coalesce_tail_rows: u32 = 200,
+    coalescing: bool = false,
+    coalesce_dirty: bool = false,
+    last_sync_ms: i64 = 0,
+    post_resize_until_ms: i64 = 0,
+    post_resize_bytes: usize = 0,
     read_buf: ipc.SocketBuffer,
     write_buf: std.ArrayList(u8),
 
@@ -770,6 +798,16 @@ test "Cfg.init uses custom modes from env vars" {
     try std.testing.expectEqual(@as(u32, 0o660), cfg.log_mode);
 }
 
+/// Transient daemon-side burst/resize tracking for mirror coalescing.
+/// Excluded from hot-upgrade checkpoint metadata (reinitialized on restore).
+const SyncRuntime = struct {
+    last_resize_ms: i64 = 0,
+    bytes_since_resize: usize = 0,
+    last_pty_output_ms: i64 = 0,
+    burst_window_start_ms: i64 = 0,
+    burst_window_bytes: usize = 0,
+};
+
 /// Daemon is responsible for managing a zmx session.
 ///
 /// It holds all the state for a running session.  Instead of a single daemon for all sessions, we
@@ -824,6 +862,7 @@ const Daemon = struct {
     epoch: u64 = 0,
     history_store: history_pages.Store = .{},
     upgrade_journal: ?upgrade_journal.Journal = null,
+    sync_state: SyncRuntime = .{},
 
     /// How much raw output stays resumable. Two minutes of a chatty build at
     /// 20KB/s, or a whole day of an idle shell - past that a client is better
@@ -1298,6 +1337,29 @@ const Daemon = struct {
         return restore_data;
     }
 
+    fn buildViewportSnapshot(
+        self: *Daemon,
+        term: *ghostty_vt.Terminal,
+    ) ?[]const u8 {
+        if (!self.has_pty_output) return null;
+        const term_output = util.serializeTerminalViewport(self.alloc, term) orelse return null;
+        const restore_data = util.rewritePromptRedraw(self.alloc, term_output) orelse return term_output;
+        self.alloc.free(term_output);
+        return restore_data;
+    }
+
+    fn noteResize(self: *Daemon) void {
+        const now_ms = std.time.milliTimestamp();
+        self.sync_state.last_resize_ms = now_ms;
+        self.sync_state.bytes_since_resize = 0;
+        for (self.clients.items) |c| {
+            if (c.coalesce_sync) {
+                c.post_resize_until_ms = now_ms + 600;
+                c.post_resize_bytes = 0;
+            }
+        }
+    }
+
     fn appendBytes(self: *Daemon, client: *Client, data: []const u8) void {
         ipc.appendMessage(self.alloc, &client.write_buf, .Output, data) catch |err| {
             std.log.warn("failed to buffer terminal state for client err={s}", .{@errorName(err)});
@@ -1324,6 +1386,19 @@ const Daemon = struct {
 
         client.did_init = true;
         client.is_mirror = true;
+        client.subscribed_output = true;
+        client.coalescing = false;
+        client.coalesce_dirty = false;
+        if ((req.flags & ipc.RESUME_FLAG_COALESCE_SYNC) != 0) {
+            client.coalesce_sync = true;
+            client.coalesce_history = history_enabled;
+            client.coalesce_tail_rows = if (req.tail_rows > 0) req.tail_rows else 200;
+            const now_ms = std.time.milliTimestamp();
+            if (self.sync_state.last_resize_ms > 0 and now_ms - self.sync_state.last_resize_ms < 600) {
+                client.post_resize_until_ms = now_ms + 600;
+                client.post_resize_bytes = 0;
+            }
+        }
 
         // A client is added to the broadcast list when it connects, which is one
         // or more loop iterations before its init arrives - so output produced in
@@ -1459,6 +1534,16 @@ const Daemon = struct {
         if (self.leader_client_fd != client.socket_fd) return;
 
         const resize = std.mem.bytesToValue(ipc.Resize, payload);
+        if (resize.cols == 0 or resize.rows == 0) return;
+
+        const current = ipc.getTerminalSize(pty_fd);
+        if (current.cols == resize.cols and current.rows == resize.rows and
+            term.cols == resize.cols and term.rows == resize.rows)
+        {
+            std.log.debug("resize unchanged rows={d} cols={d}", .{ resize.rows, resize.cols });
+            return;
+        }
+
         var ws: cross.c.struct_winsize = .{
             .ws_row = resize.rows,
             .ws_col = resize.cols,
@@ -1473,6 +1558,7 @@ const Daemon = struct {
         self.history_store.clear();
         try term.resize(self.alloc, resize.cols, resize.rows);
         if (self.upgrade_journal) |*journal| journal.recordResize(resize.cols, resize.rows);
+        self.noteResize();
         std.log.debug("resize rows={d} cols={d}", .{ resize.rows, resize.cols });
     }
 
@@ -1508,6 +1594,15 @@ const Daemon = struct {
         self.leader_client_fd = null;
         const resize = std.mem.bytesToValue(ipc.Resize, payload);
         if (resize.cols == 0 or resize.rows == 0) return;
+
+        const current = ipc.getTerminalSize(pty_fd);
+        if (current.cols == resize.cols and current.rows == resize.rows and
+            term.cols == resize.cols and term.rows == resize.rows)
+        {
+            std.log.debug("external claim unchanged rows={d} cols={d}", .{ resize.rows, resize.cols });
+            return;
+        }
+
         var ws: cross.c.struct_winsize = .{
             .ws_row = resize.rows,
             .ws_col = resize.cols,
@@ -1522,6 +1617,7 @@ const Daemon = struct {
         self.history_store.clear();
         try term.resize(self.alloc, resize.cols, resize.rows);
         if (self.upgrade_journal) |*journal| journal.recordResize(resize.cols, resize.rows);
+        self.noteResize();
         std.log.info("external claim rows={d} cols={d}", .{ resize.rows, resize.cols });
     }
 
@@ -1563,7 +1659,7 @@ const Daemon = struct {
         const line = try std.fmt.bufPrint(
             &buf,
             "pid={d} cols={d} rows={d} owners={d} mirrors={d} bound={d} output_seq={d}" ++
-                " epoch={d} stream_start={d} stream_end={d} history_pages=1 hot_upgrade=1 daemon_pid={d} upgrade_ready={d}\n",
+                " epoch={d} stream_start={d} stream_end={d} history_pages=1 hot_upgrade=1 daemon_pid={d} upgrade_ready={d} sync_frames=1\n",
             .{
                 self.pid,
                 size.cols,
@@ -1708,6 +1804,12 @@ const Daemon = struct {
         vt_stream.nextSlice(payload);
         self.has_pty_output = true;
         for (self.clients.items) |client| {
+            if (!client.subscribed_output) continue;
+            if (client.coalesce_sync and client.coalescing) {
+                client.coalesce_dirty = true;
+                self.sync_state.last_pty_output_ms = std.time.milliTimestamp();
+                continue;
+            }
             try ipc.appendMessage(self.alloc, &client.write_buf, .Output, payload);
             client.has_pending_output = true;
         }
@@ -1799,6 +1901,7 @@ fn help() !void {
         \\                                           --bind: session dies with its last owner client
         \\                                           --mirror: view/type without owning the pty size
         \\                                           --history-pages: provide history cursor (mirror only)
+        \\                                           --framed: framed stdout + burst coalescing (mirror only)
         \\  history-page <name> <anchor> <before> <limit>  Fetch older physical rows as JSON
         \\  upgrade <name> <absolute-binary>         Replace daemon while preserving session processes
         \\  claim <name> <cols> <rows>               Resize the pty externally (focus grant)
@@ -2564,7 +2667,7 @@ fn switchSesh(daemon: *Daemon, current_sesh: []const u8) !void {
     };
 }
 
-fn attach(daemon: *Daemon, mirror: bool, resume_req: ?ipc.ResumeInit, history_enabled: bool) !void {
+fn attach(daemon: *Daemon, mirror: bool, resume_req: ?ipc.ResumeInit, history_enabled: bool, framed: bool) !void {
     const sesh = socket.getSeshNameFromEnv();
     if (sesh.len > 0) {
         return switchSesh(daemon, sesh);
@@ -2635,7 +2738,7 @@ fn attach(daemon: *Daemon, mirror: bool, resume_req: ?ipc.ResumeInit, history_en
         _ = try posix.write(posix.STDOUT_FILENO, clear_seq);
     }
 
-    const looper = try clientLoop(client_sock, mirror, resume_req, history_enabled);
+    const looper = try clientLoop(client_sock, mirror, resume_req, history_enabled, framed);
     switch (looper.kind) {
         .detach => return,
         .switch_session => {
@@ -2667,7 +2770,13 @@ fn attach(daemon: *Daemon, mirror: bool, resume_req: ?ipc.ResumeInit, history_en
                     .created_at = @intCast(std.time.timestamp()),
                     .leader_client_fd = null,
                 };
-                return attach(&target_daemon, mirror, null, history_enabled);
+                const next_resume: ?ipc.ResumeInit = if (framed) .{
+                    .rows = 0,
+                    .cols = 0,
+                    .tail_rows = if (history_enabled) 200 else 0,
+                    .flags = ipc.RESUME_FLAG_COALESCE_SYNC,
+                } else null;
+                return attach(&target_daemon, mirror, next_resume, history_enabled, framed);
             }
         },
     }
@@ -2925,9 +3034,46 @@ const ClientResult = struct {
     session_name: ?[]const u8,
 };
 
+fn appendFramed(
+    alloc: std.mem.Allocator,
+    buf: *std.ArrayList(u8),
+    tag: u8,
+    payload: []const u8,
+) !void {
+    var hdr: [5]u8 = undefined;
+    hdr[0] = tag;
+    std.mem.writeInt(u32, hdr[1..5], @intCast(payload.len), .big);
+    try buf.ensureTotalCapacity(alloc, buf.items.len + hdr.len + payload.len);
+    buf.appendSliceAssumeCapacity(&hdr);
+    if (payload.len > 0) {
+        buf.appendSliceAssumeCapacity(payload);
+    }
+}
+
+/// Big-endian 36-byte status payload matching Python `struct.Struct(">BQQQQHB")`.
+fn packFramedStatus(
+    mode: u8,
+    epoch: u64,
+    offset: u64,
+    replay_bytes: u64,
+    anchor: u64,
+    cols: u16,
+    more: u8,
+) [36]u8 {
+    var out: [36]u8 = undefined;
+    out[0] = mode;
+    std.mem.writeInt(u64, out[1..9], epoch, .big);
+    std.mem.writeInt(u64, out[9..17], offset, .big);
+    std.mem.writeInt(u64, out[17..25], replay_bytes, .big);
+    std.mem.writeInt(u64, out[25..33], anchor, .big);
+    std.mem.writeInt(u16, out[33..35], cols, .big);
+    out[35] = more;
+    return out;
+}
+
 /// clientLoop sends ipc commands to its corresponding daemon.  It uses poll() as its non-blocking
 /// mechanism. It will send stdin to the daemon and receive stdout from the daemon.
-fn clientLoop(client_sock_fd: i32, mirror: bool, resume_req: ?ipc.ResumeInit, history_enabled: bool) !ClientResult {
+fn clientLoop(client_sock_fd: i32, mirror: bool, resume_req: ?ipc.ResumeInit, history_enabled: bool, framed: bool) !ClientResult {
     // use c_allocator to avoid "reached unreachable code" panic in DebugAllocator when forking
     const alloc = std.heap.c_allocator;
     defer posix.close(client_sock_fd);
@@ -2970,6 +3116,8 @@ fn clientLoop(client_sock_fd: i32, mirror: bool, resume_req: ?ipc.ResumeInit, hi
 
     var stdout_buf = try std.ArrayList(u8).initCapacity(alloc, 4096);
     defer stdout_buf.deinit(alloc);
+
+    var saw_resume_info: bool = (resume_req == null);
 
     const stdin_fd = posix.STDIN_FILENO;
 
@@ -3060,8 +3208,19 @@ fn clientLoop(client_sock_fd: i32, mirror: bool, resume_req: ?ipc.ResumeInit, hi
             while (read_buf.next()) |msg| {
                 switch (msg.header.tag) {
                     .Output => {
+                        if (!saw_resume_info) continue;
                         if (msg.payload.len > 0) {
-                            try stdout_buf.appendSlice(alloc, msg.payload);
+                            if (framed) {
+                                const chunk_max: usize = 65536;
+                                var off: usize = 0;
+                                while (off < msg.payload.len) {
+                                    const end = @min(off + chunk_max, msg.payload.len);
+                                    try appendFramed(alloc, &stdout_buf, 0x03, msg.payload[off..end]);
+                                    off = end;
+                                }
+                            } else {
+                                try stdout_buf.appendSlice(alloc, msg.payload);
+                            }
                         }
                     },
                     .Resize => {
@@ -3080,27 +3239,72 @@ fn clientLoop(client_sock_fd: i32, mirror: bool, resume_req: ?ipc.ResumeInit, hi
                     },
                     .PagedResumeInfo => {
                         if (msg.payload.len == @sizeOf(ipc.PagedResumeStatus)) {
+                            saw_resume_info = true;
                             const status = std.mem.bytesToValue(ipc.PagedResumeStatus, msg.payload);
-                            var buffer: [256]u8 = undefined;
-                            const message = try std.fmt.bufPrint(&buffer, "zmx-resume mode={s} epoch={d} offset={d} bytes={d} history={d} more={d} columns={d}\n", .{ if (status.status.mode == ipc.RESUME_CONTINUED) "continued" else "snapshot", status.status.epoch, status.status.offset, status.status.replay_bytes, status.history.anchor, status.history.remaining, status.history.columns });
-                            _ = posix.write(posix.STDERR_FILENO, message) catch {};
+                            if (framed) {
+                                const packed_status = packFramedStatus(
+                                    status.status.mode,
+                                    status.status.epoch,
+                                    status.status.offset,
+                                    status.status.replay_bytes,
+                                    status.history.anchor,
+                                    @intCast(@min(status.history.columns, std.math.maxInt(u16))),
+                                    if (status.history.remaining != 0) 1 else 0,
+                                );
+                                try appendFramed(alloc, &stdout_buf, 0x01, &packed_status);
+                            } else {
+                                var buffer: [256]u8 = undefined;
+                                const message = try std.fmt.bufPrint(&buffer, "zmx-resume mode={s} epoch={d} offset={d} bytes={d} history={d} more={d} columns={d}\n", .{ if (status.status.mode == ipc.RESUME_CONTINUED) "continued" else "snapshot", status.status.epoch, status.status.offset, status.status.replay_bytes, status.history.anchor, status.history.remaining, status.history.columns });
+                                _ = posix.write(posix.STDERR_FILENO, message) catch {};
+                            }
                         }
                     },
                     .ResumeInfo => {
                         if (msg.payload.len == @sizeOf(ipc.ResumeStatus)) {
+                            saw_resume_info = true;
                             const st = std.mem.bytesToValue(ipc.ResumeStatus, msg.payload);
-                            var line: [96]u8 = undefined;
-                            const text = std.fmt.bufPrint(
-                                &line,
-                                "zmx-resume mode={s} epoch={d} offset={d} bytes={d}\n",
-                                .{
-                                    if (st.mode == ipc.RESUME_CONTINUED) "continued" else "snapshot",
+                            if (framed) {
+                                const packed_status = packFramedStatus(
+                                    st.mode,
                                     st.epoch,
                                     st.offset,
                                     st.replay_bytes,
-                                },
-                            ) catch break;
-                            _ = posix.write(posix.STDERR_FILENO, text) catch {};
+                                    0,
+                                    0,
+                                    0,
+                                );
+                                try appendFramed(alloc, &stdout_buf, 0x01, &packed_status);
+                            } else {
+                                var line: [96]u8 = undefined;
+                                const text = std.fmt.bufPrint(
+                                    &line,
+                                    "zmx-resume mode={s} epoch={d} offset={d} bytes={d}\n",
+                                    .{
+                                        if (st.mode == ipc.RESUME_CONTINUED) "continued" else "snapshot",
+                                        st.epoch,
+                                        st.offset,
+                                        st.replay_bytes,
+                                    },
+                                ) catch break;
+                                _ = posix.write(posix.STDERR_FILENO, text) catch {};
+                            }
+                        }
+                    },
+                    .SyncFrame => {
+                        if (msg.payload.len == @sizeOf(ipc.PagedResumeStatus)) {
+                            const status = std.mem.bytesToValue(ipc.PagedResumeStatus, msg.payload);
+                            if (framed) {
+                                const packed_status = packFramedStatus(
+                                    ipc.RESUME_SYNC,
+                                    status.status.epoch,
+                                    status.status.offset,
+                                    status.status.replay_bytes,
+                                    status.history.anchor,
+                                    @intCast(@min(status.history.columns, std.math.maxInt(u16))),
+                                    if (status.history.remaining != 0) 1 else 0,
+                                );
+                                try appendFramed(alloc, &stdout_buf, 0x02, &packed_status);
+                            }
                         }
                     },
                     else => {},
@@ -3230,10 +3434,20 @@ fn daemonLoop(daemon: *Daemon, server_sock_fd: i32, pty_fd: i32, activation: ?up
             });
         }
 
-        const buffered_messages = for (daemon.clients.items) |client| {
-            if (client.read_buf.hasMessage()) break true;
-        } else false;
-        _ = try posix.poll(poll_fds.items, if (buffered_messages) 0 else -1);
+        var poll_timeout: i32 = -1;
+        for (daemon.clients.items) |client| {
+            if (client.read_buf.hasMessage()) {
+                poll_timeout = 0;
+                break;
+            }
+            if (!client.saw_first_msg) {
+                poll_timeout = if (poll_timeout < 0) 15 else @min(poll_timeout, 15);
+            }
+            if (client.coalescing) {
+                poll_timeout = if (poll_timeout < 0) 25 else @min(poll_timeout, 25);
+            }
+        }
+        _ = try posix.poll(poll_fds.items, poll_timeout);
 
         if (poll_fds.items[2].revents & posix.POLL.IN != 0) {
             drainSignalPipe();
@@ -3258,6 +3472,7 @@ fn daemonLoop(daemon: *Daemon, server_sock_fd: i32, pty_fd: i32, activation: ?up
             client.* = Client{
                 .alloc = daemon.alloc,
                 .socket_fd = client_fd,
+                .connected_at_ms = std.time.milliTimestamp(),
                 .read_buf = try ipc.SocketBuffer.init(daemon.alloc),
                 .write_buf = undefined,
             };
@@ -3317,15 +3532,16 @@ fn daemonLoop(daemon: *Daemon, server_sock_fd: i32, pty_fd: i32, activation: ?up
 
                             std.log.info("task completed exit_code={d}", .{exit_code});
 
-                            // Notify connected clients
+                            // Notify connected output-subscribed clients
                             for (daemon.clients.items) |c| {
+                                if (!c.subscribed_output) continue;
                                 ipc.appendMessage(daemon.alloc, &c.write_buf, .TaskComplete, &[_]u8{exit_code}) catch {};
                                 c.has_pending_output = true;
                             }
                         }
                     }
 
-                    // Broadcast data to all clients.
+                    // Broadcast data to subscribed clients.
                     // Rewrite OSC 133;A to include redraw=0 so the outer terminal
                     // does not clear prompt lines on resize (issue #111).
                     const broadcast_data = util.rewritePromptRedraw(daemon.alloc, buf[0..n]) orelse buf[0..n];
@@ -3334,7 +3550,52 @@ fn daemonLoop(daemon: *Daemon, server_sock_fd: i32, pty_fd: i32, activation: ?up
                     // client must be handed is byte-for-byte what the other
                     // clients got, rewrites included.
                     daemon.recordOutput(broadcast_data);
+
+                    const pty_now_ms = std.time.milliTimestamp();
+                    daemon.sync_state.last_pty_output_ms = pty_now_ms;
+                    if (daemon.sync_state.burst_window_start_ms == 0 or
+                        pty_now_ms - daemon.sync_state.burst_window_start_ms > 150)
+                    {
+                        daemon.sync_state.burst_window_start_ms = pty_now_ms;
+                        daemon.sync_state.burst_window_bytes = 0;
+                    }
+                    daemon.sync_state.burst_window_bytes += broadcast_data.len;
+                    if (daemon.sync_state.last_resize_ms > 0 and pty_now_ms - daemon.sync_state.last_resize_ms <= 600) {
+                        daemon.sync_state.bytes_since_resize += broadcast_data.len;
+                    }
+
                     for (daemon.clients.items) |client| {
+                        if (!client.subscribed_output) continue;
+                        if (client.coalesce_sync) {
+                            if (pty_now_ms <= client.post_resize_until_ms) {
+                                client.post_resize_bytes += broadcast_data.len;
+                            }
+                            if (!client.coalescing) {
+                                const backlog_hit = client.write_buf.items.len >= 128 * 1024;
+                                const burst_hit = daemon.sync_state.burst_window_bytes >= 128 * 1024;
+                                const post_resize_hit = pty_now_ms <= client.post_resize_until_ms and
+                                    client.post_resize_bytes >= 16 * 1024;
+                                if (backlog_hit or burst_hit or post_resize_hit) {
+                                    client.coalescing = true;
+                                    client.coalesce_dirty = true;
+                                    client.last_sync_ms = pty_now_ms;
+                                    std.log.debug(
+                                        "mirror entering coalesce session={s} fd={d} backlog={d} burst={d} post_resize={d}",
+                                        .{
+                                            daemon.session_name,
+                                            client.socket_fd,
+                                            client.write_buf.items.len,
+                                            daemon.sync_state.burst_window_bytes,
+                                            client.post_resize_bytes,
+                                        },
+                                    );
+                                }
+                            }
+                            if (client.coalescing) {
+                                client.coalesce_dirty = true;
+                                continue;
+                            }
+                        }
                         ipc.appendMessage(daemon.alloc, &client.write_buf, .Output, broadcast_data) catch |err| {
                             std.log.warn(
                                 "failed to buffer output for client err={s}",
@@ -3400,6 +3661,13 @@ fn daemonLoop(daemon: *Daemon, server_sock_fd: i32, pty_fd: i32, activation: ?up
 
             {
                 while (client.read_buf.next()) |msg| {
+                    client.saw_first_msg = true;
+                    switch (msg.header.tag) {
+                        .Init, .InitMirror, .InitResume, .InitPagedResume, .Run => {
+                            client.subscribed_output = true;
+                        },
+                        else => {},
+                    }
                     switch (msg.header.tag) {
                         .Input => try daemon.handleInput(client, msg.payload),
                         .Output => try daemon.handleOutput(msg.payload, &vt_stream),
@@ -3416,7 +3684,7 @@ fn daemonLoop(daemon: *Daemon, server_sock_fd: i32, pty_fd: i32, activation: ?up
                             };
                         },
                         // Daemon -> client only; a client sending it is noise.
-                        .ResumeInfo, .PagedResumeInfo => {},
+                        .ResumeInfo, .PagedResumeInfo, .SyncFrame => {},
                         .Claim => try daemon.handleClaim(pty_fd, &term, msg.payload),
                         .Release => try daemon.handleRelease(),
                         .Stat => try daemon.handleStat(client, pty_fd),
@@ -3472,6 +3740,101 @@ fn daemonLoop(daemon: *Daemon, server_sock_fd: i32, pty_fd: i32, activation: ?up
                 if (last) break :daemon_loop;
             }
         }
+
+        // Legacy `zmx tail` connects and sends no init message at all. Promote
+        // silent connections to output-subscribed after 30ms so control probes
+        // (stat/info/claim/etc.) and resuming mirrors never receive pre-init output.
+        const post_now_ms = std.time.milliTimestamp();
+        for (daemon.clients.items) |client| {
+            if (!client.saw_first_msg and post_now_ms - client.connected_at_ms >= 30) {
+                client.saw_first_msg = true;
+                client.subscribed_output = true;
+            }
+        }
+
+        // Flush coalesced .SyncFrame snapshots for synced mirrors.
+        for (daemon.clients.items) |client| {
+            if (!client.coalescing) continue;
+            // CRITICAL IPC FRAMING SAFETY: only emit when write_buf is completely
+            // drained so we never corrupt a partially-written IPC message.
+            if (client.write_buf.items.len > 0) continue;
+
+            const quiet_ms = post_now_ms - daemon.sync_state.last_pty_output_ms;
+            if (quiet_ms >= 80) {
+                // Case A (Settled): burst finished; emit bounded snapshot + fresh history anchor.
+                const snapshot = daemon.buildSnapshot(&term, client.coalesce_tail_rows);
+                defer if (snapshot) |data| daemon.alloc.free(data);
+
+                const replay_bytes: u64 = if (snapshot) |data| data.len else 0;
+                const metadata = if (client.coalesce_history and snapshot != null)
+                    daemon.history_store.capture(&term, client.coalesce_tail_rows) catch
+                        history_pages.Metadata{ .columns = term.cols }
+                else
+                    history_pages.Metadata{ .columns = term.cols };
+
+                const paged_status = ipc.PagedResumeStatus{
+                    .status = .{
+                        .mode = ipc.RESUME_SYNC,
+                        .epoch = daemon.epoch,
+                        .offset = daemon.output_bytes,
+                        .replay_bytes = replay_bytes,
+                    },
+                    .history = metadata,
+                };
+                ipc.appendMessage(daemon.alloc, &client.write_buf, .SyncFrame, std.mem.asBytes(&paged_status)) catch |err| {
+                    std.log.warn("failed to buffer SyncFrame err={s}", .{@errorName(err)});
+                    continue;
+                };
+                if (snapshot) |data| {
+                    ipc.appendMessage(daemon.alloc, &client.write_buf, .Output, data) catch |err| {
+                        std.log.warn("failed to buffer SyncFrame snapshot err={s}", .{@errorName(err)});
+                        client.write_buf.clearRetainingCapacity();
+                        continue;
+                    };
+                }
+                client.has_pending_output = true;
+                client.coalescing = false;
+                client.coalesce_dirty = false;
+                client.post_resize_until_ms = 0;
+                client.post_resize_bytes = 0;
+                client.last_sync_ms = post_now_ms;
+                std.log.info(
+                    "mirror sync settled session={s} offset={d} bytes={d}",
+                    .{ daemon.session_name, daemon.output_bytes, replay_bytes },
+                );
+            } else if (client.coalesce_dirty and post_now_ms - client.last_sync_ms >= 250) {
+                // Case B (Still bursting): emit lightweight viewport-only preview.
+                const snapshot = daemon.buildViewportSnapshot(&term);
+                defer if (snapshot) |data| daemon.alloc.free(data);
+                const data = snapshot orelse continue;
+
+                const paged_status = ipc.PagedResumeStatus{
+                    .status = .{
+                        .mode = ipc.RESUME_SYNC,
+                        .epoch = daemon.epoch,
+                        .offset = daemon.output_bytes,
+                        .replay_bytes = data.len,
+                    },
+                    .history = .{ .anchor = 0, .columns = term.cols, .remaining = 0 },
+                };
+                ipc.appendMessage(daemon.alloc, &client.write_buf, .SyncFrame, std.mem.asBytes(&paged_status)) catch |err| {
+                    std.log.warn("failed to buffer preview SyncFrame err={s}", .{@errorName(err)});
+                    continue;
+                };
+                ipc.appendMessage(daemon.alloc, &client.write_buf, .Output, data) catch |err| {
+                    std.log.warn("failed to buffer preview snapshot err={s}", .{@errorName(err)});
+                    client.write_buf.clearRetainingCapacity();
+                    continue;
+                };
+                client.has_pending_output = true;
+                client.coalesce_dirty = false;
+                client.last_sync_ms = post_now_ms;
+                std.log.debug(
+                    "mirror sync preview session={s} offset={d} bytes={d}",
+                    .{ daemon.session_name, daemon.output_bytes, data.len },
+                );
+            }
+        }
     }
 }
 
@@ -3500,4 +3863,33 @@ fn ignoreSigpipe() void {
         .flags = 0,
     };
     posix.sigaction(posix.SIG.PIPE, &act, null);
+}
+
+test "packFramedStatus and appendFramed produce exact big-endian frames" {
+    const alloc = std.testing.allocator;
+    const packed_status = packFramedStatus(
+        ipc.RESUME_SYNC,
+        0x0102030405060708,
+        0x1112131415161718,
+        0x2122232425262728,
+        0x3132333435363738,
+        0x4142,
+        1,
+    );
+    try std.testing.expectEqual(@as(usize, 36), packed_status.len);
+    try std.testing.expectEqual(@as(u8, ipc.RESUME_SYNC), packed_status[0]);
+    try std.testing.expectEqual(@as(u64, 0x0102030405060708), std.mem.readInt(u64, packed_status[1..9], .big));
+    try std.testing.expectEqual(@as(u64, 0x1112131415161718), std.mem.readInt(u64, packed_status[9..17], .big));
+    try std.testing.expectEqual(@as(u64, 0x2122232425262728), std.mem.readInt(u64, packed_status[17..25], .big));
+    try std.testing.expectEqual(@as(u64, 0x3132333435363738), std.mem.readInt(u64, packed_status[25..33], .big));
+    try std.testing.expectEqual(@as(u16, 0x4142), std.mem.readInt(u16, packed_status[33..35], .big));
+    try std.testing.expectEqual(@as(u8, 1), packed_status[35]);
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    try appendFramed(alloc, &buf, 0x02, &packed_status);
+    try std.testing.expectEqual(@as(usize, 5 + 36), buf.items.len);
+    try std.testing.expectEqual(@as(u8, 0x02), buf.items[0]);
+    try std.testing.expectEqual(@as(u32, 36), std.mem.readInt(u32, buf.items[1..5], .big));
+    try std.testing.expectEqualSlices(u8, &packed_status, buf.items[5..]);
 }

@@ -14,7 +14,7 @@ pub const Activation = struct {
 
 // Runtime ownership is reconstructed separately from serializable metadata.
 fn excluded(comptime name: []const u8) bool {
-    return comptime for (.{ "cfg", "alloc", "clients", "pty_write_buf", "resume_ring", "history_store", "upgrade_journal" }) |field| {
+    return comptime for (.{ "cfg", "alloc", "clients", "pty_write_buf", "resume_ring", "history_store", "upgrade_journal", "sync_state" }) |field| {
         if (standard.mem.eql(u8, name, field)) break true;
     } else false;
 }

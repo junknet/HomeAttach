@@ -112,9 +112,11 @@ pub fn Controller(
             }
             daemon.socket_path = try allocator.dupe(u8, checkpoint.metadata.socket_path);
             daemon.history_store = .{};
+            daemon.sync_state = .{};
             daemon.upgrade_journal = try journal_module.Journal.restore(checkpoint.journal_descriptor, checkpoint.journal_length);
             try daemon.pty_write_buf.appendSlice(allocator, checkpoint.pending_input);
             var requester_found = false;
+            const restored_at_ms = standard.time.milliTimestamp();
             for (checkpoint.connections) |connection| {
                 _ = try posix.fcntl(connection.descriptor, posix.F.GETFD, 0);
                 const client = try allocator.create(Client);
@@ -124,6 +126,9 @@ pub fn Controller(
                     .has_pending_output = connection.pending,
                     .did_init = connection.initialized,
                     .is_mirror = connection.mirror,
+                    .subscribed_output = connection.initialized,
+                    .saw_first_msg = connection.initialized,
+                    .connected_at_ms = restored_at_ms,
                     .read_buf = try protocol.SocketBuffer.init(allocator),
                     .write_buf = .empty,
                 };

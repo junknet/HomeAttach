@@ -152,3 +152,42 @@ unknown tags by design (`Tag` is non-exhaustive).
    sets executable permissions and atomically renames it over the destination.
    Running binaries retain their previous inode. This avoids overwriting a
    mapped executable and does not require terminating existing daemons.
+
+10. **Terminal reply filtering, pre-init output isolation, idempotent resize/claim,
+    and server-side burst coalescing** (`--framed`, IPC tag `SyncFrame=24`,
+    `stat` advertises `sync_frames=1`).
+    - **`util.isUserInput` / `util.isTerminalReply`**: CSI sequences with private
+      or intermediate bytes (`?`, `>`, `<`, `=`, `$`, ...) never count as user
+      typing, preventing Kitty keyboard query responses (`ESC [ ? 5 u`) and DECRPM
+      mode reports (`ESC [ ? 2026 ; 2 $ y`) from hijacking leader focus away from
+      a claimed mobile size. `isTerminalReply` also filters those replies from
+      mirrors while preserving real Kitty keypresses (`CSI ... u` with no
+      intermediates).
+    - **Pre-init `.Output` isolation & multi-read probes**: Newly accepted clients
+      stay unsubscribed (`subscribed_output=false`) until they send `.Init`,
+      `.InitMirror`, `.InitResume`, `.InitPagedResume`, or `.Run` (or silently
+      idle for 30ms for legacy `zmx tail`). Control probes (`stat`, `info`,
+      `claim`, `history-page`, etc.) never receive stray `.Output` frames, and
+      both `statLine()` and `ipc.probeSession()` loop until deadline skipping
+      non-matching tags. `clientLoop` also drops `.Output` arriving before
+      `ResumeInfo`/`PagedResumeInfo` as defense-in-depth.
+    - **Idempotent `handleClaim` / `handleResize`**: Resizes whose `(cols, rows)`
+      already match both the PTY and `ghostty-vt` skip `TIOCSWINSZ`,
+      `history_store.clear()`, `term.resize()`, and journal resize entries,
+      preserving freshly captured history anchors while `handleClaim` still clears
+      `leader_client_fd`.
+    - **Server-side burst coalescing (`--framed`, `SyncFrame=24`)**: Mirror
+      clients attaching with `--framed` set `RESUME_FLAG_COALESCE_SYNC` on
+      `ResumeInit.flags` (reusing the former `_reserved` slot; wire size stays
+      32 bytes) and emit binary stdout frames `[tag:1][len:4 BE][payload]`
+      (`0x01` initial resume/paged status, `0x02` coalesced `SyncFrame` status,
+      `0x03` output bytes) with a 36-byte big-endian status payload (`>BQQQQHB`).
+      When a mirror's backlog reaches 128 KiB, daemon burst output reaches 128 KiB
+      in 150ms, or post-resize redraw reaches 16 KiB within 600ms, the daemon
+      suppresses raw `.Output` for that mirror and emits periodic viewport-only
+      previews (`util.serializeTerminalViewport`, every 250ms) during sustained
+      floods and a settled full bounded snapshot (`tail_rows` + fresh history
+      anchor) once PTY output has been quiet for 80ms — only when `write_buf` is
+      fully drained so IPC framing is never torn. New daemon runtime state
+      (`sync_state`) is excluded from hot-upgrade checkpoint metadata so running
+      daemons remain hot-upgradable.

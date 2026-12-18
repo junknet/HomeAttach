@@ -489,6 +489,10 @@ pub fn isUserInput(payload: []const u8) bool {
             switch (action) {
                 .print => return true, // printable characters
                 .csi_dispatch => |csi| {
+                    // Private/intermediate CSI bytes (?, >, <, =, $, ...) belong to
+                    // terminal replies, mode reports, or extended mouse events —
+                    // never intentional user typing.
+                    if (csi.intermediates.len > 0) continue;
                     // kitty keyboard: CSI ... u or CSI ... ~
                     // legacy modified keys: CSI 27 ; ... ~
                     // arrow/function keys with modifiers: CSI 1 ; <mod> A-D
@@ -534,6 +538,22 @@ pub fn isTerminalReply(payload: []const u8) bool {
                 .esc_dispatch => return false,
                 .csi_dispatch => |csi| switch (csi.final) {
                     'R', 'n', 'c', 't', 'I', 'O' => saw_reply = true,
+                    // Kitty keyboard query response: CSI ? <flags> u
+                    'u' => {
+                        if (std.mem.indexOfScalar(u8, csi.intermediates, '?') != null) {
+                            saw_reply = true;
+                        } else {
+                            return false;
+                        }
+                    },
+                    // DECRPM mode report: CSI [?] <Ps> ; <Pm> $ y
+                    'y' => {
+                        if (std.mem.indexOfScalar(u8, csi.intermediates, '$') != null) {
+                            saw_reply = true;
+                        } else {
+                            return false;
+                        }
+                    },
                     'M', 'm', '<' => return false,
                     else => return false,
                 },
@@ -557,6 +577,24 @@ pub fn serializeTerminalState(
     alloc: std.mem.Allocator,
     term: *ghostty_vt.Terminal,
     tail_rows: u32,
+) ?[]const u8 {
+    return serializeTerminalStateEx(alloc, term, tail_rows, true);
+}
+
+/// Serialize only the active viewport (no scrollback), clearing the visible
+/// screen first so the receiver repaints in-place without scrolling history.
+pub fn serializeTerminalViewport(
+    alloc: std.mem.Allocator,
+    term: *ghostty_vt.Terminal,
+) ?[]const u8 {
+    return serializeTerminalStateEx(alloc, term, 0, false);
+}
+
+fn serializeTerminalStateEx(
+    alloc: std.mem.Allocator,
+    term: *ghostty_vt.Terminal,
+    tail_rows: u32,
+    include_scrollback: bool,
 ) ?[]const u8 {
     var builder: std.Io.Writer.Allocating = .init(alloc);
     defer builder.deinit();
@@ -589,29 +627,33 @@ pub fn serializeTerminalState(
     //
     // See: https://github.com/neurosnap/zmx/issues/31
 
-    // Phase 1: scrollback only (if any exists)
-    if (has_scrollback) {
-        if (active_top.up(1)) |sb_bottom_row| {
-            var sb_bottom = sb_bottom_row;
-            sb_bottom.x = @intCast(pages.cols - 1);
+    // Phase 1: scrollback only (if requested and any exists)
+    if (include_scrollback) {
+        if (has_scrollback) {
+            if (active_top.up(1)) |sb_bottom_row| {
+                var sb_bottom = sb_bottom_row;
+                sb_bottom.x = @intCast(pages.cols - 1);
 
-            // Start at most [tail_rows] above the visible screen. `up` returning
-            // null means there is less scrollback than the cap, so the whole of
-            // it is already within budget.
-            const sb_top = if (tail_rows > 0)
-                (active_top.up(tail_rows) orelse screen_top)
-            else
-                screen_top;
+                // Start at most [tail_rows] above the visible screen. `up` returning
+                // null means there is less scrollback than the cap, so the whole of
+                // it is already within budget.
+                const sb_top = if (tail_rows > 0)
+                    (active_top.up(tail_rows) orelse screen_top)
+                else
+                    screen_top;
 
-            serializeTranscriptRows(&builder.writer, sb_top, sb_bottom, pages.rows) catch |failure| {
-                std.log.warn("failed to format scrollback error={s}", .{@errorName(failure)});
-                return null;
-            };
+                serializeTranscriptRows(&builder.writer, sb_top, sb_bottom, pages.rows) catch |failure| {
+                    std.log.warn("failed to format scrollback error={s}", .{@errorName(failure)});
+                    return null;
+                };
+            }
+
+            // Clear visible screen after scrollback. \x1b[2J clears only the visible
+            // rows (not the scrollback buffer). \x1b[H homes the cursor. \x1b[0m resets
+            // SGR style so phase 1 styles don't bleed into phase 2.
+            builder.writer.writeAll("\x1b[2J\x1b[H\x1b[0m") catch {};
         }
-
-        // Clear visible screen after scrollback. \x1b[2J clears only the visible
-        // rows (not the scrollback buffer). \x1b[H homes the cursor. \x1b[0m resets
-        // SGR style so phase 1 styles don't bleed into phase 2.
+    } else {
         builder.writer.writeAll("\x1b[2J\x1b[H\x1b[0m") catch {};
     }
 
@@ -1598,6 +1640,92 @@ test "isTerminalReply: mirror mouse events are user input" {
     // Mouse reports must reach a mirror session without claiming desktop leadership.
     try testing.expect(!isTerminalReply("\x1b[<64;1;1M")); // wheel up
     try testing.expect(!isTerminalReply("\x1b[<65;1;1M")); // wheel down
+}
+
+test "isUserInput: excludes terminal replies and private CSI sequences" {
+    // Kitty keyboard protocol query responses (CSI ? <flags> u)
+    try testing.expect(!isUserInput("\x1b[?5u"));
+    try testing.expect(!isUserInput("\x1b[?0u"));
+    // DECRPM mode report (CSI ? <Ps> ; <Pm> $ y)
+    try testing.expect(!isUserInput("\x1b[?2026;2$y"));
+    // Device attributes replies (DA1 / DA2)
+    try testing.expect(!isUserInput("\x1b[?1;2c"));
+    try testing.expect(!isUserInput("\x1b[>1;10;0c"));
+    // Cursor position report (CPR)
+    try testing.expect(!isUserInput("\x1b[12;34R"));
+
+    // Real Kitty keyboard presses and standard keys MUST still register
+    try testing.expect(isUserInput("\x1b[97u"));
+    try testing.expect(isUserInput("\x1b[99;5u"));
+    try testing.expect(isUserInput("\x1b[13;2u"));
+    try testing.expect(isUserInput("\x1b[3~"));
+    try testing.expect(isUserInput("\x1b[1;5A"));
+    try testing.expect(isUserInput("\x1bOA"));
+    // Reply coalesced with real typing still registers as user input
+    try testing.expect(isUserInput("\x1b[?5ua"));
+}
+
+test "isTerminalReply: classifies Kitty query replies and DECRPM reports" {
+    try testing.expect(isTerminalReply("\x1b[?5u"));
+    try testing.expect(isTerminalReply("\x1b[?0u"));
+    try testing.expect(isTerminalReply("\x1b[?2026;2$y"));
+    try testing.expect(isTerminalReply("\x1b[4;2$y"));
+    try testing.expect(isTerminalReply("\x1b[?5u\x1b[?2026;2$y"));
+    try testing.expect(isTerminalReply("\x1b[?1;2c"));
+    try testing.expect(isTerminalReply("\x1b[>1;10;0c"));
+    try testing.expect(isTerminalReply("\x1b[12;34R"));
+
+    // Real Kitty keypresses are NOT terminal replies
+    try testing.expect(!isTerminalReply("\x1b[97u"));
+    try testing.expect(!isTerminalReply("\x1b[99;5u"));
+    try testing.expect(!isTerminalReply("\x1b[13;2u"));
+    try testing.expect(!isTerminalReply("\x1b[?5ua"));
+}
+
+test "serializeTerminalViewport restores active screen and cursor without scrollback" {
+    const alloc = testing.allocator;
+
+    var term = try testCreateTerminal(alloc, 80, 24, "");
+    defer term.deinit(alloc);
+
+    var stream = term.vtStream();
+    defer stream.deinit();
+
+    var buf: [32]u8 = undefined;
+    for (0..80) |i| {
+        const line = std.fmt.bufPrint(&buf, "SCROLL_ONLY_{d}\r\n", .{i}) catch unreachable;
+        stream.nextSlice(line);
+    }
+    stream.nextSlice("\x1b[?2026h\x1b[2J\x1b[3;8HVIEW_TOP\x1b[12;15HVIEW_MID\x1b[18;10H");
+
+    const viewport = serializeTerminalViewport(alloc, &term) orelse return error.SerializationFailed;
+    defer alloc.free(viewport);
+
+    // Must not carry synchronized_output or scrollback lines
+    try testing.expect(std.mem.indexOf(u8, viewport, "\x1b[?2026h") == null);
+    try testing.expect(std.mem.indexOf(u8, viewport, "SCROLL_ONLY_0") == null);
+
+    // Replay into a terminal that already had stale screen content
+    var client = try testCreateTerminal(alloc, 80, 24, "\x1b[2J\x1b[1;1HSTALE_CONTENT_ROW_1");
+    defer client.deinit(alloc);
+    {
+        var cstream = client.vtStream();
+        defer cstream.deinit();
+        cstream.nextSlice(viewport);
+    }
+
+    // No scrollback rows should have been created on client
+    const cpages = &client.screens.active.pages;
+    try testing.expect(cpages.getTopLeft(.screen).eql(cpages.getTopLeft(.active)));
+
+    const plain = try client.plainString(alloc);
+    defer alloc.free(plain);
+    try testing.expect(std.mem.indexOf(u8, plain, "STALE_CONTENT_ROW_1") == null);
+    try testing.expect(std.mem.indexOf(u8, plain, "SCROLL_ONLY_0") == null);
+    try expectScreensMatch(alloc, &term, &client);
+    try expectMarkerAtRow(alloc, &client, "VIEW_TOP", 2);
+    try expectMarkerAtRow(alloc, &client, "VIEW_MID", 11);
+    try expectCursorAt(&client, 17, 9);
 }
 
 test "isUserInput: focus events excluded" {

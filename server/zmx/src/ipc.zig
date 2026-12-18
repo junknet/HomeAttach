@@ -39,6 +39,7 @@ pub const Tag = enum(u8) {
     PagedResumeInfo = 21,
     HistoryPage = 22,
     Upgrade = 23,
+    SyncFrame = 24,
     // Non-exhaustive: this enum comes off the wire via bytesToValue and
     // @enumFromInt, so out-of-range values (18-255) are representable
     // rather than UB. Switches must handle `_` (unknown tag).
@@ -89,13 +90,19 @@ pub const ResumeInit = extern struct {
     /// Scrollback rows a snapshot may carry; 0 means everything the daemon has.
     /// A phone keeps its own scrollback and only needs enough to fill a screen.
     tail_rows: u32 = 0,
-    _reserved: u32 = 0,
+    /// Feature flags (same 4-byte slot as former `_reserved`; 0 preserves legacy behavior).
+    flags: u32 = 0,
 };
 
 /// The daemon started the client's picture over; whatever it had is stale.
 pub const RESUME_SNAPSHOT: u8 = 0;
 /// The daemon sent exactly the bytes the client had not seen; its screen stands.
 pub const RESUME_CONTINUED: u8 = 1;
+/// The daemon coalesced a large burst and is sending an atomic state sync.
+pub const RESUME_SYNC: u8 = 2;
+
+/// Flag on ResumeInit.flags: allow daemon to coalesce large bursts into SyncFrame.
+pub const RESUME_FLAG_COALESCE_SYNC: u32 = 1 << 0;
 
 /// What the daemon just did, and where that leaves the client's cursor. Sent
 /// before the replayed bytes so the client knows whether to keep its screen.
@@ -296,34 +303,39 @@ pub fn probeSession(
     alloc: std.mem.Allocator,
     socket_path: []const u8,
 ) SessionProbeError!SessionProbeResult {
-    const timeout_ms = 1000;
+    const timeout_ms: i64 = 1000;
     const fd = try connectSession(socket_path);
     errdefer posix.close(fd);
 
     send(fd, .Info, "") catch return error.Unexpected;
 
-    var poll_fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
-    const poll_result = posix.poll(&poll_fds, timeout_ms) catch return error.Unexpected;
-    if (poll_result == 0) {
-        return error.Timeout;
-    }
-
     var sb = SocketBuffer.init(alloc) catch return error.Unexpected;
     defer sb.deinit();
 
-    const n = sb.read(fd) catch return error.Unexpected;
-    if (n == 0) return error.Unexpected;
+    const deadline = std.time.milliTimestamp() + timeout_ms;
+    while (true) {
+        const remaining = deadline - std.time.milliTimestamp();
+        if (remaining <= 0) return error.Timeout;
 
-    while (sb.next()) |msg| {
-        if (msg.header.tag == .Info) {
-            if (msg.payload.len != @sizeOf(Info)) return error.InfoSizeMismatch;
-            return .{
-                .fd = fd,
-                .info = std.mem.bytesToValue(Info, msg.payload[0..@sizeOf(Info)]),
-            };
+        var poll_fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+        const poll_result = posix.poll(&poll_fds, @intCast(remaining)) catch return error.Unexpected;
+        if (poll_result == 0) {
+            return error.Timeout;
+        }
+
+        const n = sb.read(fd) catch return error.Unexpected;
+        if (n == 0) return error.Unexpected;
+
+        while (sb.next()) |msg| {
+            if (msg.header.tag == .Info) {
+                if (msg.payload.len != @sizeOf(Info)) return error.InfoSizeMismatch;
+                return .{
+                    .fd = fd,
+                    .info = std.mem.bytesToValue(Info, msg.payload[0..@sizeOf(Info)]),
+                };
+            }
         }
     }
-    return error.Unexpected;
 }
 
 //  WIRE PROTOCOL FREEZE — read before "fixing" any test below.
@@ -337,16 +349,22 @@ test "Info wire size is frozen" {
     try std.testing.expectEqual(@as(usize, 552), @sizeOf(Info));
     // packed struct{u8,u32} backs to u40 → @sizeOf rounds to 8, not 5.
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(Header));
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(ResumeInit));
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(ResumeStatus));
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(PagedResumeStatus));
 }
 
 test "Tag wire values are frozen" {
     inline for (.{
-        .{ Tag.Input, 0 },  .{ Tag.Output, 1 },        .{ Tag.Resize, 2 },
-        .{ Tag.Detach, 3 }, .{ Tag.DetachAll, 4 },     .{ Tag.Kill, 5 },
-        .{ Tag.Info, 6 },   .{ Tag.Init, 7 },          .{ Tag.History, 8 },
-        .{ Tag.Run, 9 },    .{ Tag.Ack, 10 },          .{ Tag.Switch, 11 },
-        .{ Tag.Write, 12 }, .{ Tag.TaskComplete, 13 }, .{ Tag.InitMirror, 14 },
-        .{ Tag.Claim, 15 }, .{ Tag.Release, 16 },      .{ Tag.Stat, 17 },
+        .{ Tag.Input, 0 },            .{ Tag.Output, 1 },         .{ Tag.Resize, 2 },
+        .{ Tag.Detach, 3 },           .{ Tag.DetachAll, 4 },      .{ Tag.Kill, 5 },
+        .{ Tag.Info, 6 },             .{ Tag.Init, 7 },           .{ Tag.History, 8 },
+        .{ Tag.Run, 9 },              .{ Tag.Ack, 10 },           .{ Tag.Switch, 11 },
+        .{ Tag.Write, 12 },           .{ Tag.TaskComplete, 13 },  .{ Tag.InitMirror, 14 },
+        .{ Tag.Claim, 15 },           .{ Tag.Release, 16 },       .{ Tag.Stat, 17 },
+        .{ Tag.InitResume, 18 },      .{ Tag.ResumeInfo, 19 },    .{ Tag.InitPagedResume, 20 },
+        .{ Tag.PagedResumeInfo, 21 }, .{ Tag.HistoryPage, 22 },   .{ Tag.Upgrade, 23 },
+        .{ Tag.SyncFrame, 24 },
     }) |p| try std.testing.expectEqual(@as(u8, p[1]), @intFromEnum(p[0]));
 }
 
