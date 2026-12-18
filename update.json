@@ -1,8 +1,8 @@
 {
-  "versionCode": 20,
-  "versionName": "1.5.3",
-  "apkUrl": "https://github.com/junknet/HomeAttach/releases/download/v1.5.3/app-release.apk",
-  "sha256": "08ca6196624948d7acef9234d00d9940d854c9dfc1e3aa09adfcefb3eaa0f111",
-  "sizeBytes": 28993504,
+  "versionCode": 21,
+  "versionName": "1.6.0",
+  "apkUrl": "https://github.com/junknet/HomeAttach/releases/download/v1.6.0/app-release.apk",
+  "sha256": "5e4304ed3bdf5a0c0fe41772303d06bf55c15384b88b1f631c934856b4c5c09e",
+  "sizeBytes": 28996416,
   "notes": "修复终端重影（拦截 Yakuake 自动应答抢占尺寸、隔离预初始化输出泄露、补齐 DECSET 2026 同步帧与组合字符测宽）；新增服务端突发合并视口同步解决超长会话打开刷屏；消除冗余尺寸抢占与主屏软键盘重绘，并在设置与抽屉新增「保持 PC 尺寸」2D 平移模式。"
 }
