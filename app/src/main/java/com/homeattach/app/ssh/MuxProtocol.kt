@@ -63,6 +63,9 @@ internal object MuxProtocol {
     /** The host sent exactly what was missed; the screen already on the phone stands. */
     const val RESUME_CONTINUED = 1
 
+    /** Server-pushed mid-stream coalesced state sync; replayBytes of VT snapshot follow immediately. */
+    const val RESUME_SYNC = 2
+
     /**
      * A cap is part of the protocol, not a local guard: without it a corrupted length header makes
      * the reader wait for bytes that are never coming, and the terminal simply stops.
@@ -135,13 +138,15 @@ internal object MuxProtocol {
     /** The host's answer to an OPEN, or null when the frame is too short to be one. */
     fun readReady(payload: ByteArray): MuxReady? {
         if (payload.size < READY_HEADER_BYTES) return null
+        val mode = payload[0].toInt() and 0xff
         return MuxReady(
-            continued = payload[0].toInt() == RESUME_CONTINUED,
+            continued = mode == RESUME_CONTINUED,
             epoch = readLong(payload, 1),
             offset = readLong(payload, 9),
             replayBytes = readLong(payload, 17),
             sessionName = String(payload, READY_HEADER_BYTES, payload.size - READY_HEADER_BYTES,
                 Charsets.UTF_8),
+            sync = mode == RESUME_SYNC,
         )
     }
 
@@ -235,6 +240,8 @@ internal data class MuxReady(
      */
     val replayBytes: Long,
     val sessionName: String,
+    /** True when the host pushed a mid-stream coalesced state sync ([MuxProtocol.RESUME_SYNC]). */
+    val sync: Boolean = false,
 )
 
 internal data class MuxHistoryRow(val text: String, val wrapped: Boolean)

@@ -87,6 +87,13 @@ class SettingsStore(context: Context) {
         prefs.edit().putInt(KEY_MAX_IME_HEIGHT, height).apply()
     }
 
+    fun loadResizeRemotePty(default: Boolean = true): Boolean =
+        prefs.getBoolean(KEY_RESIZE_REMOTE_PTY, default)
+
+    fun saveResizeRemotePty(value: Boolean) {
+        prefs.edit().putBoolean(KEY_RESIZE_REMOTE_PTY, value).apply()
+    }
+
     companion object {
         private const val KEY_HOST = "host"
         private const val KEY_PORT = "port"
@@ -95,5 +102,6 @@ class SettingsStore(context: Context) {
         private const val KEY_FONT_PX = "terminal_font_px"
         private const val KEY_MAX_IME_HEIGHT = "max_ime_height"
         private const val KEY_LAST_UPDATE_CHECK = "last_update_check"
+        private const val KEY_RESIZE_REMOTE_PTY = "resize_remote_pty"
     }
 }

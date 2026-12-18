@@ -63,8 +63,15 @@ public final class TerminalRenderer {
      */
     public final void render(TerminalEmulator mEmulator, Canvas canvas, int topRow, float topRowOffsetPx,
                              int selectionY1, int selectionY2, int selectionX1, int selectionX2) {
+        render(mEmulator, canvas, topRow, topRowOffsetPx, 0f, mEmulator.mRows,
+            selectionY1, selectionY2, selectionX1, selectionX2);
+    }
+
+    public final void render(TerminalEmulator mEmulator, Canvas canvas, int topRow, float topRowOffsetPx,
+                             float leftOffsetPx, int visibleRows,
+                             int selectionY1, int selectionY2, int selectionX1, int selectionX2) {
         final boolean reverseVideo = mEmulator.isReverseVideo();
-        final int endRow = topRow + mEmulator.mRows + (topRowOffsetPx > 0f ? 1 : 0);
+        final int endRow = Math.min(mEmulator.mRows, topRow + visibleRows + (topRowOffsetPx > 0f ? 1 : 0));
         final int columns = mEmulator.mColumns;
         final int cursorCol = mEmulator.getCursorCol();
         final int cursorRow = mEmulator.getCursorRow();
@@ -77,7 +84,7 @@ public final class TerminalRenderer {
             canvas.drawColor(palette[TextStyle.COLOR_INDEX_FOREGROUND], PorterDuff.Mode.SRC);
 
         canvas.save();
-        canvas.translate(0f, -topRowOffsetPx);
+        canvas.translate(-leftOffsetPx, -topRowOffsetPx);
 
         float heightOffset = mFontLineSpacingAndAscent;
         for (int row = topRow; row < endRow; row++) {
@@ -113,12 +120,22 @@ public final class TerminalRenderer {
                 final boolean insideSelection = column >= selx1 && column <= selx2;
                 final long style = lineObject.getStyle(column);
 
-                // Check if the measured text width for this code point is not the same as that expected by wcwidth().
+                // Advance past trailing combining characters (e.g. U+FE0F variation selector / ZWJ)
+                // before measuring: a base symbol + U+FE0F can widen to a 2-cell emoji glyph, and
+                // measuring only the base code point under-reports its width and overflows adjacent cells.
+                int nextCharIndex = currentCharIndex + charsForCodePoint;
+                while (nextCharIndex < charsUsedInLine && WcWidth.width(line, nextCharIndex) <= 0) {
+                    nextCharIndex += Character.isHighSurrogate(line[nextCharIndex]) ? 2 : 1;
+                }
+                final int cellChars = nextCharIndex - currentCharIndex;
+
+                // Check if the measured text width for this cell is not the same as that expected by wcwidth().
                 // This could happen for some fonts which are not truly monospace, or for more exotic characters such as
                 // smileys which android font renders as wide.
-                // If this is detected, we draw this code point scaled to match what wcwidth() expects.
-                final float measuredCodePointWidth = (codePoint < asciiMeasures.length) ? asciiMeasures[codePoint] : mTextPaint.measureText(line,
-                    currentCharIndex, charsForCodePoint);
+                // If this is detected, we draw this cell scaled to match what wcwidth() expects.
+                final float measuredCodePointWidth = (cellChars == 1 && codePoint < asciiMeasures.length)
+                    ? asciiMeasures[codePoint]
+                    : mTextPaint.measureText(line, currentCharIndex, cellChars);
                 final boolean fontWidthMismatch = Math.abs(measuredCodePointWidth / mFontWidth - codePointWcWidth) > 0.01;
 
                 if (style != lastRunStyle || insideCursor != lastRunInsideCursor || insideSelection != lastRunInsideSelection || fontWidthMismatch || lastRunFontWidthMismatch) {
@@ -146,12 +163,7 @@ public final class TerminalRenderer {
                 }
                 measuredWidthForRun += measuredCodePointWidth;
                 column += codePointWcWidth;
-                currentCharIndex += charsForCodePoint;
-                while (currentCharIndex < charsUsedInLine && WcWidth.width(line, currentCharIndex) <= 0) {
-                    // Eat combining chars so that they are treated as part of the last non-combining code point,
-                    // instead of e.g. being considered inside the cursor in the next run.
-                    currentCharIndex += Character.isHighSurrogate(line[currentCharIndex]) ? 2 : 1;
-                }
+                currentCharIndex = nextCharIndex;
             }
 
             final int columnWidthSinceLastRun = columns - lastRunStartColumn;

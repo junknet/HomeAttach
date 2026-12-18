@@ -24,4 +24,6 @@
     <string name="terminal_host_setup_title">无法打开终端</string>
     <string name="terminal_open_settings">设置</string>
     <string name="terminal_key_new">新建</string>
+    <string name="terminal_fit_phone_width">跟随手机宽度</string>
+    <string name="terminal_keep_pc_size">保持 PC 尺寸（不重绘）</string>
 </resources>

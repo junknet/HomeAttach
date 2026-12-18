@@ -8,6 +8,10 @@
     <string name="settings_intro">连接家中电脑上的 SSH 服务。</string>
     <string name="settings_section_server">服务器</string>
     <string name="settings_section_auth">身份认证</string>
+    <string name="settings_section_terminal">终端</string>
+    <string name="settings_resize_remote_pty_title">跟随手机宽度</string>
+    <string name="settings_resize_remote_pty_on">自动调整电脑端终端尺寸以适配手机屏幕</string>
+    <string name="settings_resize_remote_pty_off">保持 PC 尺寸，不触发重绘（支持拖动与双指缩放）</string>
     <string name="settings_section_update">更新</string>
 
     <string name="settings_host_label">主机</string>

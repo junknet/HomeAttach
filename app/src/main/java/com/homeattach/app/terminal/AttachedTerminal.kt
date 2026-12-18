@@ -50,9 +50,15 @@ object AttachedTerminal {
         sessionName: String,
         sessionLabel: String,
         config: HostConfig,
+        resizeRemotePty: Boolean = true,
     ): TerminalAttachment {
-        val attachment = reusable(sessionName, config)
-            ?: admit(sessionName, sessionLabel, config, context)
+        val existing = reusable(sessionName, config)
+        val attachment = if (existing != null) {
+            existing.setResizeRemotePty(resizeRemotePty)
+            existing
+        } else {
+            admit(sessionName, sessionLabel, config, context, resizeRemotePty)
+        }
         makeCurrent(attachment)
         attachment.retryNow()
         TerminalService.start(context.applicationContext)
@@ -86,6 +92,7 @@ object AttachedTerminal {
         sessionLabel: String,
         config: HostConfig,
         context: Context,
+        resizeRemotePty: Boolean,
     ): TerminalAttachment {
         val onScreen = _current.value?.sessionName
         for (evicted in sessionsToEvict(attachments.keys.toList(), sessionName, onScreen, MAX_CACHED_ATTACHMENTS)) {
@@ -96,6 +103,7 @@ object AttachedTerminal {
             sessionLabel = sessionLabel,
             config = config,
             context = context.applicationContext,
+            resizeRemotePty = resizeRemotePty,
         ).also { attachments[sessionName] = it }
     }
 

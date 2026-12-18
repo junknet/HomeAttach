@@ -65,6 +65,11 @@ class MuxProtocolTest {
     }
 
     @Test
+    fun `zero focus frame encodes release`() {
+        assertArrayEquals(byteArrayOf(4, 5, 0, 0, 0, 4, 0, 0, 0, 0), MuxProtocol.focus(5, 0, 0))
+    }
+
+    @Test
     fun `length is big endian across the whole header`() {
         // 300 bytes is 0x0000012C: catches a reader that only looks at the low byte, which every
         // frame under 256 bytes would hide.
@@ -210,6 +215,7 @@ class MuxProtocolTest {
         val ready = MuxProtocol.readReady(payload)!!
 
         assertTrue(ready.continued)
+        assertFalse(ready.sync)
         assertEquals(9L, ready.epoch)
         assertEquals(4096L, ready.offset)
         // The bytes about to arrive that the offset already counts. Counting them again is what
@@ -224,8 +230,27 @@ class MuxProtocolTest {
         val ready = MuxProtocol.readReady(payload)!!
 
         assertFalse(ready.continued)
+        assertFalse(ready.sync)
         assertEquals(0L, ready.epoch)
         assertEquals("alpha", ready.sessionName)
+    }
+
+    @Test
+    fun `a sync ready decodes mode two as sync and not continuation`() {
+        val payload = byteArrayOf(MuxProtocol.RESUME_SYNC.toByte()) +
+            byteArrayOf(0, 0, 0, 0, 0, 0, 0, 7) +
+            byteArrayOf(0, 0, 0, 0, 0, 0, 0x20, 0) +
+            byteArrayOf(0, 0, 0, 0, 0, 0, 4, 0) +
+            "beta".toByteArray()
+        val ready = MuxProtocol.readReady(payload)!!
+
+        assertEquals(2, MuxProtocol.RESUME_SYNC)
+        assertTrue(ready.sync)
+        assertFalse(ready.continued)
+        assertEquals(7L, ready.epoch)
+        assertEquals(8192L, ready.offset)
+        assertEquals(1024L, ready.replayBytes)
+        assertEquals("beta", ready.sessionName)
     }
 
     @Test

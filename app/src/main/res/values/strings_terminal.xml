@@ -37,4 +37,6 @@
 
     <!-- Not a key: starts a session on the PC. A word, so it is translated. -->
     <string name="terminal_key_new">New</string>
+    <string name="terminal_fit_phone_width">Fit phone width</string>
+    <string name="terminal_keep_pc_size">Keep PC size (no resize)</string>
 </resources>

@@ -193,10 +193,21 @@ internal object TerminalMux {
     /**
      * Claims remote pty size ownership for [slot]. Only the session actually on screen may do this:
      * the claim is exclusive per session on the host, and every registered session stays live here.
+     * Returns whether a live channel was available to carry the frame.
      */
-    fun claimFocus(slot: Slot, columns: Int, rows: Int) {
-        if (columns <= 0 || rows <= 0) return
-        connection.get()?.takeIf { !it.closed }?.send(MuxProtocol.focus(slot.sid, columns, rows))
+    fun claimFocus(slot: Slot, columns: Int, rows: Int): Boolean {
+        if (columns <= 0 || rows <= 0) return false
+        val channel = connection.get()?.takeIf { !it.closed } ?: return false
+        channel.send(MuxProtocol.focus(slot.sid, columns, rows))
+        return true
+    }
+
+    /**
+     * Releases remote pty size ownership for [slot] so the PC reclaims its native size.
+     * A 0x0 FOCUS frame asks `tsess-mux` to run `zmx release <name>`.
+     */
+    fun releaseFocus(slot: Slot) {
+        connection.get()?.takeIf { !it.closed }?.send(MuxProtocol.focus(slot.sid, 0, 0))
     }
 
     /** What the channel is doing, for callers that have to tell "not answering" from "not up". */

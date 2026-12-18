@@ -27,6 +27,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -108,6 +109,7 @@ fun SettingsScreen(
     var port by remember { mutableStateOf(if (initial.port > 0) initial.port.toString() else "22") }
     var username by remember { mutableStateOf(initial.username) }
     var keyPem by remember { mutableStateOf(initial.privateKeyPem) }
+    var resizeRemotePty by remember { mutableStateOf(settingsStore.loadResizeRemotePty()) }
 
     // Key material is masked by default when one is already stored; a freshly pasted key
     // stays visible so the user can eyeball what they pasted.
@@ -566,6 +568,58 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.error,
                 )
+            }
+
+            SectionHeader(stringResource(R.string.settings_section_terminal))
+
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.2f),
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable {
+                        val next = !resizeRemotePty
+                        resizeRemotePty = next
+                        settingsStore.saveResizeRemotePty(next)
+                    },
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 12.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.settings_resize_remote_pty_title),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = stringResource(
+                                if (resizeRemotePty) R.string.settings_resize_remote_pty_on
+                                else R.string.settings_resize_remote_pty_off,
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = resizeRemotePty,
+                        onCheckedChange = { next ->
+                            resizeRemotePty = next
+                            settingsStore.saveResizeRemotePty(next)
+                        },
+                    )
+                }
             }
 
             SectionHeader(stringResource(R.string.settings_section_update))

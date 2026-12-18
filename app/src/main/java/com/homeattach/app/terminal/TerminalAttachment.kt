@@ -61,10 +61,18 @@ class TerminalAttachment(
     val sessionLabel: String,
     val config: HostConfig,
     context: Context,
+    resizeRemotePty: Boolean = true,
 ) {
 
     private val _status = MutableStateFlow<AttachStatus>(AttachStatus.Connecting)
     val status: StateFlow<AttachStatus> = _status.asStateFlow()
+
+    /**
+     * Whether this phone claims and resizes the remote pty to match its own viewport. When false,
+     * the phone views the PC's native dimensions via pan/zoom without ever sending a resize claim.
+     */
+    private val _resizeRemotePty = MutableStateFlow(resizeRemotePty)
+    val resizeRemotePty: StateFlow<Boolean> = _resizeRemotePty.asStateFlow()
 
     /**
      * Latches true the first time the emulator processes any remote output, and never clears. The
@@ -86,6 +94,7 @@ class TerminalAttachment(
     private val foreground = AtomicBoolean(false)
 
     private val measuredSize = AtomicReference<RemoteTerminalSize?>(null)
+    private val lastClaimedSize = AtomicReference<RemoteTerminalSize?>(null)
 
     /** Terminal state that is neither connecting nor reconnecting: nothing revives from these. */
     @Volatile
@@ -110,20 +119,25 @@ class TerminalAttachment(
     /** Bytes still to arrive that [cursor] already counts; see [MuxReady.replayBytes]. */
     private val replayRemaining = AtomicLong(0)
 
-    val terminal = RemoteTerminalSession(
+    val terminal: RemoteTerminalSession = RemoteTerminalSession(
         context = context.applicationContext,
         onInput = { bytes -> slot.get()?.let { TerminalMux.sendInput(it, bytes) } },
         onResize = { columns, rows ->
             val size = RemoteTerminalSize(columns, rows)
             val previous = measuredSize.getAndSet(size)
             // The first measurement is what the attach was waiting for.
-            if (previous == null) attachOnce()
-            if (foreground.get()) declareGrid(size)
-            // Only the visible terminal drives the remote size — a mirror attach never owns it, so
-            // for a backgrounded session there is nothing to send. And only on a real change: the
-            // IME opening and closing re-measures the grid constantly, and re-claiming on every one
-            // would put a frame and a host-side resize behind each keyboard flap.
-            if (foreground.get() && previous != size) claimFocus()
+            val attachedNow = previous == null && attachOnce()
+            val isForeground = foreground.get()
+            val resizeEnabled = _resizeRemotePty.value
+            if (isForeground && resizeEnabled) declareGrid(size)
+            val alternateScreen = terminal.session.emulator?.isAlternateBufferActive == true
+            if (shouldClaimOnResize(previous, size, isForeground, resizeEnabled, alternateScreen)) {
+                claimFocus()
+            } else if (previous == null && !attachedNow && isForeground && resizeEnabled) {
+                // Attach timed out before first layout (OPEN went out 0x0): claim now.
+                claimFocus()
+                requestFreshSnapshot()
+            }
             // Only a *width* change invalidates the picture the host sent. A row count change is a
             // pty resize the emulator absorbs locally, pulling rows out of the transcript or
             // pushing them back into it, so the screen stays the screen. Asking for a fresh
@@ -176,11 +190,12 @@ class TerminalAttachment(
      * The wait is bounded: a session that somehow never measures still attaches, just without the
      * size, which is the behaviour this replaced.
      */
-    private fun attachOnce() {
-        if (released.get() || !attached.compareAndSet(false, true)) return
+    private fun attachOnce(): Boolean {
+        if (released.get() || !attached.compareAndSet(false, true)) return false
         val size = measuredSize.get()
-        val claim = size?.takeIf { foreground.get() }
+        val claim = claimSizeForOpen(size, foreground.get(), _resizeRemotePty.value)
         requestedSnapshotSize.set(size)
+        if (claim != null) lastClaimedSize.set(claim)
         val registered = TerminalMux.register(
             config,
             sessionName,
@@ -193,25 +208,59 @@ class TerminalAttachment(
             ),
         )
         if (registered == null) {
+            lastClaimedSize.set(null)
             moveTo(AttachStatus.Failed(NO_FREE_SLOT, FailureCause.HOST_SETUP))
             finished = true
-        } else {
-            slot.set(registered)
+            return false
         }
+        slot.set(registered)
+        return true
     }
 
     /**
-     * Move this attachment on or off screen. Taking the foreground re-claims pty size ownership,
-     * because the PC takes it back the moment someone types there; giving it up simply stops
-     * claiming, leaving the size to whoever asks next.
+     * Move this attachment on or off screen. Taking the foreground re-claims pty size ownership
+     * when [resizeRemotePty] is enabled, because the PC takes it back the moment someone types
+     * there; giving it up simply stops claiming, leaving the size to whoever asks next.
      */
     fun setForeground(value: Boolean) {
         if (foreground.getAndSet(value) == value) return
         // The declared grid follows the foreground. A slot is re-opened on every reconnect, and a
         // size in that frame is a claim: from a session nobody is looking at, that would resize the
         // terminal the user *is* looking at.
-        declareGrid(if (value) measuredSize.get() else null)
-        if (value) claimFocus()
+        declareGrid(if (value && _resizeRemotePty.value) measuredSize.get() else null)
+        if (value) claimFocus(force = true)
+    }
+
+    /**
+     * Switch between fitting the remote pty to the phone's width (`enabled = true`) and keeping the
+     * PC's native size (`enabled = false`). Optional [updateGrid] lets the view update its fixed
+     * grid right as the mode flips so the new phone width is claimed without a stale round-trip.
+     */
+    fun setResizeRemotePty(enabled: Boolean, updateGrid: (() -> Unit)? = null) {
+        if (_resizeRemotePty.value == enabled) {
+            updateGrid?.invoke()
+            return
+        }
+        _resizeRemotePty.value = enabled
+        if (enabled) {
+            val before = measuredSize.get()
+            updateGrid?.invoke()
+            if (foreground.get()) {
+                val after = measuredSize.get()
+                declareGrid(after)
+                if ((after != null && lastClaimedSize.get() != after) || before == after) {
+                    claimFocus(force = true)
+                }
+                if (before == null || after == null || before.columns == after.columns) {
+                    requestFreshSnapshot()
+                }
+            }
+        } else {
+            lastClaimedSize.set(null)
+            declareGrid(null)
+            slot.get()?.let(TerminalMux::releaseFocus)
+            updateGrid?.invoke()
+        }
     }
 
     private fun declareGrid(size: RemoteTerminalSize?) {
@@ -221,15 +270,17 @@ class TerminalAttachment(
     }
 
     /**
-     * Re-claim pty size ownership for this phone. No-op while backgrounded — that is what keeps a
-     * pooled session from resizing the visible one — and no-op before the first layout, since the
-     * grid is not known yet.
+     * Re-claim pty size ownership for this phone. No-op while backgrounded, when keeping PC size,
+     * before the first layout, or when [force] is false and the same grid was already claimed.
      */
-    fun claimFocus() {
-        if (!foreground.get() || released.get()) return
+    fun claimFocus(force: Boolean = false) {
+        if (!foreground.get() || released.get() || !_resizeRemotePty.value) return
         val live = slot.get() ?: return
         val size = measuredSize.get() ?: return
-        TerminalMux.claimFocus(live, size.columns, size.rows)
+        if (!force && lastClaimedSize.get() == size) return
+        if (TerminalMux.claimFocus(live, size.columns, size.rows)) {
+            lastClaimedSize.set(size)
+        }
     }
 
     /** Retry now instead of waiting out the backoff. The screen calls this on resume: the radio is
@@ -259,6 +310,21 @@ class TerminalAttachment(
     private fun handleReady(ready: MuxReady) {
         if (released.get()) return
 
+        if (ready.sync) {
+            // A fresh OPEN snapshot is already in flight; ignore an older server-pushed sync so
+            // our own snapshot's READY is what clears awaitingSnapshot.
+            if (awaitingSnapshot.get()) return
+            epoch.set(ready.epoch)
+            cursor.set(ready.offset)
+            replayRemaining.set(ready.replayBytes)
+            terminal.beginSnapshot(ready.replayBytes)
+            if (BuildConfig.DEBUG) {
+                Log.i(TAG, "session=$sessionName synced at ${ready.offset} (${ready.replayBytes}B)")
+            }
+            moveTo(AttachStatus.Connected)
+            return
+        }
+
         awaitingSnapshot.set(false)
         // The grid can move between asking for a picture and being given one. Only a width that no
         // longer matches makes the answer unusable — same reason as the resize path above, and
@@ -279,9 +345,21 @@ class TerminalAttachment(
         }
 
         moveTo(AttachStatus.Connected)
-        // A re-attach lands with the host's idea of the size, so the visible terminal has to say
-        // again that the grid is the phone's.
-        claimFocus()
+        if (ready.continued) {
+            // Reconnect may have occurred after the PC typed and reclaimed focus.
+            claimFocus(force = true)
+        } else {
+            val currentSize = measuredSize.get()
+            val lastClaimed = lastClaimedSize.get()
+            val alternateScreen = terminal.session.emulator?.isAlternateBufferActive == true
+            if (currentSize != null && (lastClaimed == null ||
+                    shouldClaimOnResize(lastClaimed, currentSize, foreground.get(), _resizeRemotePty.value, alternateScreen))
+            ) {
+                // OPEN already claimed the grid synchronously when it carried a non-zero size; only
+                // claim again if OPEN went out without a size or a qualifying resize happened since.
+                claimFocus(force = false)
+            }
+        }
     }
 
     private fun handleOutput(data: ByteArray) {
@@ -304,13 +382,18 @@ class TerminalAttachment(
             awaitingSnapshot.set(false)
             return
         }
-        requestedSnapshotSize.set(measuredSize.get())
+        val size = measuredSize.get()
+        requestedSnapshotSize.set(size)
+        if (foreground.get() && _resizeRemotePty.value && size != null) {
+            declareGrid(size)
+            lastClaimedSize.set(size)
+        }
         TerminalMux.requestSnapshot(current)
     }
 
     fun onHistoryScroll(topRow: Int, historyRows: Int, visibleRows: Int) {
         if (released.get() || !historyReady || terminal.session.emulator?.isAlternateBufferActive != false) return
-        if (topRow == 0) {
+        if (topRow >= 0) {
             if (_historyState.value != HistoryLoadState.LOADING) _historyState.value = HistoryLoadState.IDLE
             return
         }
@@ -435,4 +518,35 @@ class TerminalAttachment(
         /** How long the attach waits for a grid before going without one. Two frames. */
         const val ATTACH_WITHOUT_GRID_MS = 32L
     }
+}
+
+/**
+ * Grid to include in an OPEN frame so the host claims it before serializing the initial snapshot.
+ * Returns null unless this attachment is foregrounded and allowed to resize the remote pty.
+ */
+internal fun claimSizeForOpen(
+    measured: RemoteTerminalSize?,
+    foreground: Boolean,
+    resizeRemotePty: Boolean,
+): RemoteTerminalSize? = measured?.takeIf { foreground && resizeRemotePty }
+
+/**
+ * Whether a local viewport resize should claim a new remote pty size (`FOCUS` -> `SIGWINCH`).
+ *
+ * The initial measurement (`previous == null`) is already carried synchronously in `OPEN`. In the
+ * primary screen buffer, row-only changes (soft keyboard toggling) are absorbed locally by the
+ * emulator's transcript, so skipping remote `SIGWINCH` prevents multi-megabyte TUI redraw storms;
+ * full-screen apps in the alternate screen buffer still need height updates so status bars and
+ * prompts stay above the keyboard.
+ */
+internal fun shouldClaimOnResize(
+    previous: RemoteTerminalSize?,
+    next: RemoteTerminalSize,
+    foreground: Boolean,
+    resizeRemotePty: Boolean,
+    alternateScreen: Boolean,
+): Boolean {
+    if (!foreground || !resizeRemotePty) return false
+    if (previous == null || previous == next) return false
+    return previous.columns != next.columns || alternateScreen
 }

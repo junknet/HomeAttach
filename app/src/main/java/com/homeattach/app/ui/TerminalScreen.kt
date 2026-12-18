@@ -42,6 +42,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.ModalDrawerSheet
@@ -152,12 +153,44 @@ fun TerminalScreen(
     // Re-entering a session that is still attached reuses it as-is. Reconnects are the
     // attachment's own business - this screen only reports what it is doing.
     val attachment = remember(sessionName) {
-        AttachedTerminal.open(context, sessionName, sessionLabel, settingsStore.load())
+        AttachedTerminal.open(
+            context,
+            sessionName,
+            sessionLabel,
+            settingsStore.load(),
+            resizeRemotePty = settingsStore.loadResizeRemotePty(),
+        )
     }
     val remoteTerminalSession = attachment.terminal
     val status by attachment.status.collectAsState()
     val hasOutput by attachment.hasOutput.collectAsState()
     val historyState by attachment.historyState.collectAsState()
+    val resizeRemotePty by attachment.resizeRemotePty.collectAsState()
+    val currentRemoteSession = sessions.firstOrNull { it.name == sessionName }
+    val remoteFixedCols = if (!resizeRemotePty &&
+        currentRemoteSession?.cols != null && currentRemoteSession.rows != null &&
+        currentRemoteSession.cols > 0 && currentRemoteSession.rows > 0
+    ) currentRemoteSession.cols else 0
+    val remoteFixedRows = if (remoteFixedCols > 0) currentRemoteSession?.rows ?: 0 else 0
+
+    LaunchedEffect(resizeRemotePty, currentRemoteSession?.cols, currentRemoteSession?.rows, terminalView) {
+        terminalView?.setRemoteFixedGrid(remoteFixedCols, remoteFixedRows)
+    }
+
+    fun toggleResizeRemotePty(enabled: Boolean) {
+        settingsStore.saveResizeRemotePty(enabled)
+        attachment.setResizeRemotePty(enabled) {
+            if (enabled) {
+                terminalView?.setRemoteFixedGrid(0, 0)
+            } else {
+                val cols = currentRemoteSession?.cols ?: 0
+                val rows = currentRemoteSession?.rows ?: 0
+                if (cols > 0 && rows > 0) {
+                    terminalView?.setRemoteFixedGrid(cols, rows)
+                }
+            }
+        }
+    }
 
     // Live IME composing text (voice dictation stream). A pty can't express rewrites, so the
     // preedit renders locally in an overlay strip; only the finalized text goes down the wire.
@@ -413,6 +446,43 @@ fun TerminalScreen(
                         color = MaterialTheme.colorScheme.onSurface
                     )
 
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { toggleResizeRemotePty(!resizeRemotePty) }
+                            .padding(horizontal = 18.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp),
+                        ) {
+                            Text(
+                                text = stringResource(
+                                    if (resizeRemotePty) R.string.terminal_fit_phone_width
+                                    else R.string.terminal_keep_pc_size,
+                                ),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (!resizeRemotePty && remoteFixedCols > 0 && remoteFixedRows > 0) {
+                                Text(
+                                    text = "${remoteFixedCols}×${remoteFixedRows}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = resizeRemotePty,
+                            onCheckedChange = ::toggleResizeRemotePty,
+                        )
+                    }
+
                     androidx.compose.material3.HorizontalDivider(
                         modifier = Modifier.padding(vertical = 8.dp),
                         color = MaterialTheme.colorScheme.outlineVariant
@@ -480,6 +550,7 @@ fun TerminalScreen(
                                     view.setTerminalViewClient(terminalViewClient)
                                     view.setIsTerminalViewKeyLoggingEnabled(com.homeattach.app.BuildConfig.DEBUG)
                                     view.setImePreeditListener { preedit -> imePreedit = preedit }
+                                    view.setRemoteFixedGrid(remoteFixedCols, remoteFixedRows)
                                     view.attachSession(remoteTerminalSession.session)
                                     // Termux setTextSize is pixels; set before first layout so
                                     // font metrics are non-zero and cols/rows compute correctly.
@@ -492,7 +563,7 @@ fun TerminalScreen(
                                     view.isFocusable = true
                                     view.isFocusableInTouchMode = true
                                     view.setOnFocusChangeListener { _, hasFocus ->
-                                        if (hasFocus) attachment.claimFocus()
+                                        if (hasFocus) attachment.claimFocus(force = false)
                                     }
                                     remoteTerminalSession.onScreenUpdated = { view.onScreenUpdated() }
                                     remoteTerminalSession.onUserInput = { view.scrollToBottom() }
@@ -503,7 +574,11 @@ fun TerminalScreen(
                                 }
                             },
                             update = { view ->
+                                view.setRemoteFixedGrid(remoteFixedCols, remoteFixedRows)
                                 view.attachSession(remoteTerminalSession.session)
+                                view.setOnFocusChangeListener { _, hasFocus ->
+                                    if (hasFocus) attachment.claimFocus(force = false)
+                                }
                                 remoteTerminalSession.onScreenUpdated = { view.onScreenUpdated() }
                                 remoteTerminalSession.onUserInput = { view.scrollToBottom() }
                                 view.setHistoryScrollListener { topRow, historyRows, visibleRows ->

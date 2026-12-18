@@ -7,6 +7,10 @@
     <string name="settings_intro">Connect to the SSH server on your home PC.</string>
     <string name="settings_section_server">Server</string>
     <string name="settings_section_auth">Authentication</string>
+    <string name="settings_section_terminal">Terminal</string>
+    <string name="settings_resize_remote_pty_title">Fit phone width</string>
+    <string name="settings_resize_remote_pty_on">Resizes the PC terminal to match this phone</string>
+    <string name="settings_resize_remote_pty_off">Keep PC size (no resize; pan and pinch-zoom)</string>
     <string name="settings_section_update">Updates</string>
 
     <string name="settings_host_label">Host</string>

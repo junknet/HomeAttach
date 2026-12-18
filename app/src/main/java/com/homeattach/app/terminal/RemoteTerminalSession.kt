@@ -110,6 +110,13 @@ class RemoteTerminalSession(
     )
 
     private val drainRunnable = Runnable { drainOutput() }
+    private val syncTimeoutRunnable = Runnable {
+        if (finished.get()) return@Runnable
+        syncDeferStartedAt = 0L
+        if (pendingRepaint) {
+            flushRepaint(SystemClock.elapsedRealtime())
+        }
+    }
 
     /**
      * Screen changes parsed but not yet drawn, and when the last draw happened.
@@ -124,6 +131,8 @@ class RemoteTerminalSession(
      */
     private var pendingRepaint = false
     private var lastRepaintAt = 0L
+    /** Elapsed-realtime timestamp when DECSET 2026 started deferring a repaint; 0 when inactive. */
+    private var syncDeferStartedAt = 0L
 
     /**
      * Debug-only throughput counters, reported once a second.
@@ -180,7 +189,6 @@ class RemoteTerminalSession(
                             snapshotRemaining = operation.replayBytes
                             if (snapshotRemaining == 0L) {
                                 publishSnapshot()
-                                screenChanged = true
                             }
                         }
                         is TerminalRenderOperation.Output -> {
@@ -192,7 +200,6 @@ class RemoteTerminalSession(
                                 snapshotRemaining -= operation.bytes.size
                                 if (snapshotRemaining == 0L) {
                                     publishSnapshot()
-                                    screenChanged = true
                                 }
                             } else {
                                 screenChanged = true
@@ -244,18 +251,41 @@ class RemoteTerminalSession(
             onFirstOutput()
         }
         if (pendingRepaint) {
-            // Draw once the parser has caught up, and otherwise no more often than
-            // [REPAINT_MIN_INTERVAL_MS] - which only bites while behind, since catching up is the
-            // first condition. A drain is always scheduled again while anything is pending, so a
-            // skipped draw is a deferred one, never a dropped one.
+            // Defer repaints while DECSET 2026 (Synchronized Output) is active so partial frames
+            // split across 6ms parse slices never flash on screen, bounded by a safety timeout in
+            // case an app forgets to send CSI ? 2026 l. Outside sync output, draw once the parser
+            // has caught up and otherwise no more often than [REPAINT_MIN_INTERVAL_MS].
             val now = SystemClock.elapsedRealtime()
-            if (!renderQueue.hasPending() || now - lastRepaintAt >= REPAINT_MIN_INTERVAL_MS) {
-                pendingRepaint = false
-                lastRepaintAt = now
-                if (BuildConfig.DEBUG) statRepaints++
-                onScreenUpdated()
+            val syncActive = session.emulator?.isSynchronizedOutputActive == true
+            if (syncActive) {
+                if (syncDeferStartedAt == 0L) {
+                    syncDeferStartedAt = now
+                    mainHandler.removeCallbacks(syncTimeoutRunnable)
+                    mainHandler.postDelayed(syncTimeoutRunnable, SYNC_OUTPUT_TIMEOUT_MS)
+                }
+                if (now - syncDeferStartedAt >= SYNC_OUTPUT_TIMEOUT_MS) {
+                    flushRepaint(now)
+                }
+            } else {
+                val wasSyncDeferred = syncDeferStartedAt != 0L
+                if (wasSyncDeferred || !renderQueue.hasPending() || now - lastRepaintAt >= REPAINT_MIN_INTERVAL_MS) {
+                    flushRepaint(now)
+                }
             }
         }
+    }
+
+    private fun clearSyncDefer() {
+        syncDeferStartedAt = 0L
+        mainHandler.removeCallbacks(syncTimeoutRunnable)
+    }
+
+    private fun flushRepaint(now: Long) {
+        clearSyncDefer()
+        pendingRepaint = false
+        lastRepaintAt = now
+        if (BuildConfig.DEBUG) statRepaints++
+        onScreenUpdated()
     }
 
     private fun publishSnapshot() {
@@ -263,6 +293,8 @@ class RemoteTerminalSession(
         session.replaceRemoteEmulator(restored)
         snapshotEmulator = null
         snapshotRemaining = 0
+        onFirstOutput()
+        flushRepaint(SystemClock.elapsedRealtime())
         onSnapshotRendered()
     }
 
@@ -344,6 +376,7 @@ class RemoteTerminalSession(
     fun finish() {
         if (!finished.compareAndSet(false, true)) return
         renderQueue.clear()
+        syncDeferStartedAt = 0L
         mainHandler.removeCallbacksAndMessages(null)
         historyWorker.shutdownNow()
         runCatching { session.finishIfRunning() }
@@ -413,6 +446,8 @@ class RemoteTerminalSession(
          * spending the whole main thread drawing frames of a screen it is already behind.
          */
         const val REPAINT_MIN_INTERVAL_MS = 100L
+        /** Safety cap for DECSET 2026 synchronized-output deferral if an app drops CSI ? 2026 l. */
+        const val SYNC_OUTPUT_TIMEOUT_MS = 150L
         // Deep scrollback: the buffer is a lazily-allocated row-pointer array, so a big cap
         // costs ~80KB of references up front and real memory only as history fills.
         const val TRANSCRIPT_ROWS = 10000
