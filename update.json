@@ -4,5 +4,5 @@
   "apkUrl": "https://github.com/junknet/HomeAttach/releases/download/v1.5.3/app-release.apk",
   "sha256": "08ca6196624948d7acef9234d00d9940d854c9dfc1e3aa09adfcefb3eaa0f111",
   "sizeBytes": 28993504,
-  "notes": "终端页新增「新建」键：一键在电脑上开一个会话并直接进去，不用退回列表。同时含 1.5.2 的快捷键一行放下，以及 1.5.1 的性能修复。"
+  "notes": "修复终端重影（拦截 Yakuake 自动应答抢占尺寸、隔离预初始化输出泄露、补齐 DECSET 2026 同步帧与组合字符测宽）；新增服务端突发合并视口同步解决超长会话打开刷屏；消除冗余尺寸抢占与主屏软键盘重绘，并在设置与抽屉新增「保持 PC 尺寸」2D 平移模式。"
 }
