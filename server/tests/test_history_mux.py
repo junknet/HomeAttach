@@ -7,8 +7,8 @@ import time
 import pytest
 
 from conftest import MuxClient, pgid_process_count, read_calls
-from muxproto import ERROR, HISTORY, HISTORY_PAGE, OUTPUT, READY, ENDED
-from muxproto import close_frame, encode, history_frame, input_frame, open_frame
+from muxproto import ERROR, HISTORY, HISTORY_PAGE, OUTPUT, READY, ENDED, RESUME_SYNC
+from muxproto import close_frame, decode_ready, encode, history_frame, input_frame, open_frame
 
 
 ANCHOR = "18446744073709551615"
@@ -169,3 +169,27 @@ def test_disconnect_terminates_history_workers(history_client):
     client.close_stdin()
     assert client.wait() == 0
     assert pgid_process_count(client.pgid) == 0
+
+
+def test_framed_sync_updates_history_anchor_and_serves_pages(history_client):
+    client = history_client(FAKE_SYNC_FRAMES="1")
+    client.send(open_frame(1, "sync-history"))
+    first_ready = decode_ready(client.expect(lambda f: f.type == READY and f.sid == 1).payload)
+    assert not first_ready.sync
+    initial_meta = page_reply(client)
+    assert initial_meta == {
+        "status": "ok", "anchor": "1001", "before": 0, "next": 0,
+        "columns": 80, "more": True, "rows": [],
+    }
+    sync_ready = decode_ready(client.expect(lambda f: f.type == READY and f.sid == 1).payload)
+    assert sync_ready.mode == RESUME_SYNC and sync_ready.sync
+    synced_meta = page_reply(client)
+    assert synced_meta == {
+        "status": "ok", "anchor": "2002", "before": 0, "next": 0,
+        "columns": 100, "more": True, "rows": [],
+    }
+    client.send(history_frame(1, "2002", 0, 3))
+    page = page_reply(client)
+    assert page["status"] == "ok"
+    assert page["anchor"] == "2002"
+    assert page["next"] == 3

@@ -76,6 +76,7 @@ READY_HEADER = struct.Struct(">BQQQ")
 
 RESUME_SNAPSHOT = 0
 RESUME_CONTINUED = 1
+RESUME_SYNC = 2
 
 # A payload cap is part of the protocol, not a local guard: without it a
 # corrupted length header makes the reader allocate whatever it was handed and
@@ -131,6 +132,10 @@ class Ready:
     def continued(self) -> bool:
         return self.mode == RESUME_CONTINUED
 
+    @property
+    def sync(self) -> bool:
+        return self.mode == RESUME_SYNC
+
 
 def decode_ready(payload: bytes) -> Ready:
     mode, epoch, offset, replay = READY_HEADER.unpack_from(payload, 0)
@@ -147,6 +152,10 @@ def input_frame(sid: int, data: bytes) -> bytes:
 
 def focus_frame(sid: int, cols: int, rows: int) -> bytes:
     return encode(FOCUS, sid, struct.pack(">HH", cols, rows))
+
+
+def release_focus_frame(sid: int) -> bytes:
+    return focus_frame(sid, 0, 0)
 
 
 def decode_focus(payload: bytes) -> tuple[int, int]:

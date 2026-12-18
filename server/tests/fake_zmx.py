@@ -44,12 +44,23 @@ from __future__ import annotations
 import os
 import json
 import signal
+import struct
 import sys
 import time
 
 GREETING = b"%s ready\n"
 FLOOD_CHUNK = b"F" * 1024
 BEAT_INTERVAL_S = 0.05
+
+FRAMED_HEADER = struct.Struct(">BI")
+FRAMED_STATUS = struct.Struct(">BQQQQHB")
+FRAMED_READY = 0x01
+FRAMED_SYNC = 0x02
+FRAMED_OUTPUT = 0x03
+
+RESUME_SNAPSHOT = 0
+RESUME_CONTINUED = 1
+RESUME_SYNC = 2
 
 
 def log_call(verb: str, args: list[str], env_key: str = "FAKE_ZMX_LOG") -> None:
@@ -67,6 +78,49 @@ def write_out(data: bytes, tolerate_errors: bool = False) -> bool:
         return True
     except OSError:
         return tolerate_errors
+
+
+def write_all(data: bytes, tolerate_errors: bool = False) -> bool:
+    view = memoryview(data)
+    while view:
+        try:
+            written = os.write(1, view)
+        except OSError:
+            return tolerate_errors
+        if written == 0:
+            return tolerate_errors
+        view = view[written:]
+    return True
+
+
+def write_frame(tag: int, payload: bytes, tolerate_errors: bool = False) -> bool:
+    return write_all(FRAMED_HEADER.pack(tag, len(payload)) + payload, tolerate_errors)
+
+
+def parse_resume_args(args: list[str]) -> tuple[bool, int, int, int, int]:
+    """Parse --resume/--tail/--history-pages and log attach arguments."""
+    spec = None
+    name = name_of(args)
+    for i, arg in enumerate(args):
+        if arg == "--resume" and i + 1 < len(args):
+            spec = args[i + 1]
+        if arg == "--tail" and i + 1 < len(args):
+            log_call("tail", [name, args[i + 1]], "FAKE_ZMX_ATTACH_LOG")
+    if spec is None:
+        return False, RESUME_SNAPSHOT, 0, 0, 0
+    epoch_str, _, offset_str = spec.partition(":")
+    asked_epoch, asked_offset = int(epoch_str or 0), int(offset_str or 0)
+    live_epoch = int(os.environ.get("FAKE_ZMX_EPOCH", "7777"))
+    live_offset = int(os.environ.get("FAKE_ZMX_OFFSET", "0"))
+    continued = asked_epoch == live_epoch and 0 < asked_offset <= live_offset
+    mode_name = "continued" if continued else "snapshot"
+    log_call("resume", [name, mode_name, str(asked_epoch), str(asked_offset)],
+             "FAKE_ZMX_ATTACH_LOG")
+    if "--history-pages" in args:
+        log_call("history-pages", [name], "FAKE_ZMX_ATTACH_LOG")
+    replay = max(live_offset - asked_offset, 0) if continued else 0
+    mode = RESUME_CONTINUED if continued else RESUME_SNAPSHOT
+    return True, mode, live_epoch, live_offset, replay
 
 
 def report_resume(args: list[str]) -> None:
@@ -173,6 +227,145 @@ def run_attach(name: str) -> int:
             return 0
 
 
+def run_attach_framed(name: str, args: list[str]) -> int:
+    leaked = os.environ.get("ZMX_SESSION")
+    if leaked:
+        log_call("leaked-zmx-session", [leaked])
+    log_call("framed", [name], "FAKE_ZMX_ATTACH_LOG")
+
+    _, mode, live_epoch, live_offset, replay = parse_resume_args(args)
+    history_enabled = "--history-pages" in args
+    linger = name.startswith("linger-")
+    if linger:
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
+    if name.startswith("sync-corrupt-"):
+        # Emit an oversized frame length to verify the mux tears down only this slot.
+        write_all(FRAMED_HEADER.pack(FRAMED_OUTPUT, (1 << 20) + 1))
+        return 0
+
+    if name.startswith("sync-"):
+        initial_snap = b"initial-screen\n"
+        initial_anchor = 1001 if history_enabled else 0
+        initial_cols = 80 if history_enabled else 0
+        initial_more = 1 if history_enabled else 0
+        if not write_frame(
+            FRAMED_READY,
+            FRAMED_STATUS.pack(
+                RESUME_SNAPSHOT, live_epoch, 100, len(initial_snap),
+                initial_anchor, initial_cols, initial_more,
+            ),
+            linger,
+        ):
+            return 0
+        if not write_frame(FRAMED_OUTPUT, initial_snap, linger):
+            return 0
+        if name.startswith("sync-big-"):
+            # Multiple CHUNK_BYTES frames before SYNC to exercise FIFO ordering across turns.
+            if not write_frame(FRAMED_OUTPUT, b"P" * 20000, linger):
+                return 0
+        else:
+            if not write_frame(FRAMED_OUTPUT, b"before-sync\n", linger):
+                return 0
+
+        if name.startswith("sync-preview-"):
+            preview_snap = b"PREVIEW-SNAP\n"
+            preview_cols = 80 if history_enabled else 0
+            if not write_frame(
+                FRAMED_SYNC,
+                FRAMED_STATUS.pack(
+                    RESUME_SYNC, live_epoch, 200, len(preview_snap),
+                    0, preview_cols, 0,
+                ),
+                linger,
+            ):
+                return 0
+            if not write_frame(FRAMED_OUTPUT, preview_snap, linger):
+                return 0
+
+        sync_snap = b"SYNC-SNAPSHOT-PAYLOAD\n"
+        sync_anchor = 2002 if history_enabled else 0
+        sync_cols = 100 if history_enabled else 0
+        sync_more = 1 if history_enabled else 0
+        if not write_frame(
+            FRAMED_SYNC,
+            FRAMED_STATUS.pack(
+                RESUME_SYNC, live_epoch, 500, len(sync_snap),
+                sync_anchor, sync_cols, sync_more,
+            ),
+            linger,
+        ):
+            return 0
+        if not write_frame(FRAMED_OUTPUT, sync_snap, linger):
+            return 0
+        if not write_frame(FRAMED_OUTPUT, b"after-sync-live\n", linger):
+            return 0
+        while True:
+            try:
+                if not os.read(0, 4096):
+                    return 0
+            except OSError:
+                return 0
+
+    if history_enabled:
+        columns = int(os.environ.get("FAKE_ZMX_COLUMNS", "80"))
+        if mode == RESUME_CONTINUED:
+            anchor, more = 0, 0
+        else:
+            anchor = int(os.environ.get("FAKE_HISTORY_ANCHOR", "18446744073709551615"))
+            more = 1
+    else:
+        anchor, columns, more = 0, 0, 0
+
+    if not write_frame(
+        FRAMED_READY,
+        FRAMED_STATUS.pack(mode, live_epoch, live_offset, replay, anchor, columns, more),
+        linger,
+    ):
+        return 0
+    if not write_frame(FRAMED_OUTPUT, GREETING % name.encode(), linger) and not linger:
+        return 0
+
+    if name.startswith("die-"):
+        return 0
+
+    if name.startswith("flood-"):
+        while write_frame(FRAMED_OUTPUT, FLOOD_CHUNK, linger):
+            pass
+        return 0
+
+    if name.startswith("beat-"):
+        beat = 0
+        while True:
+            time.sleep(BEAT_INTERVAL_S)
+            beat += 1
+            if not write_frame(FRAMED_OUTPUT, b"beat %d\n" % beat, linger) and not linger:
+                return 0
+
+    if name.startswith("echo-"):
+        while True:
+            try:
+                data = os.read(0, 4096)
+            except OSError:
+                return 0
+            if not data:
+                return 0
+            if not write_frame(FRAMED_OUTPUT, b"echo:" + data, linger) and not linger:
+                return 0
+
+    if linger:
+        while True:
+            time.sleep(BEAT_INTERVAL_S)
+            write_frame(FRAMED_OUTPUT, b"linger\n", True)
+
+    while True:
+        try:
+            if not os.read(0, 4096):
+                return 0
+        except OSError:
+            return 0
+
+
 def main(argv: list[str]) -> int:
     if not argv:
         print("fake_zmx: no verb", file=sys.stderr)
@@ -192,6 +385,8 @@ def main(argv: list[str]) -> int:
             # cheaper than discovering it against a real session.
             print("fake_zmx: attach without --mirror", file=sys.stderr)
             return 2
+        if "--framed" in args:
+            return run_attach_framed(name, args)
         report_resume(args)
         return run_attach(name)
 
@@ -231,6 +426,11 @@ def main(argv: list[str]) -> int:
             # out whether the daemon knows how to resume at all. $FAKE_ZMX_NO_EPOCH
             # stands in for a host that predates the resume patches.
             log_call("stat", args, "FAKE_ZMX_STAT_LOG")
+            flaky_path = os.environ.get("FAKE_ZMX_FLAKY_STAT")
+            if flaky_path and not os.path.exists(flaky_path):
+                with open(flaky_path, "w", encoding="utf-8") as handle:
+                    handle.write("1\n")
+                return 0
             if os.environ.get("FAKE_ZMX_NO_EPOCH"):
                 sys.stdout.write("pid=1 cols=80 rows=24 owners=1 mirrors=0 bound=1\n")
                 return 0
@@ -240,6 +440,7 @@ def main(argv: list[str]) -> int:
                 f"pid=1 cols=80 rows=24 owners=1 mirrors=0 bound=1 output_seq=1"
                 f" epoch={epoch} stream_start=0 stream_end={end}"
                 + (" history_pages=1" if os.environ.get("FAKE_HISTORY_ENABLED") else "")
+                + (" sync_frames=1" if os.environ.get("FAKE_SYNC_FRAMES") else "")
                 + "\n"
             )
             return 0

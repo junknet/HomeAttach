@@ -16,6 +16,7 @@ problems measured on a real device against the current N-channel design:
 
 from __future__ import annotations
 
+import json
 import time
 
 import muxproto
@@ -540,5 +541,408 @@ def test_a_session_the_poll_has_not_seen_is_still_probed(
         wait_for_warm_stat_cache(stat_log)
         client.open_session(1, "quiet-alpha")
         assert stat_probes(stat_log) == ["stat quiet-alpha"]
+    finally:
+        client.shutdown()
+
+
+# ---------- focus ownership & release ----------
+
+
+def test_open_with_grid_marks_claimed_and_releases_on_close(mux, zmx_log):
+    """OPEN with a non-zero grid claims the pty before the host draws, so
+    closing that slot must release ownership even if no FOCUS frame followed."""
+    mux.open_session(1, "quiet-alpha", cols=60, rows=50)
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and "claim quiet-alpha 60 50" not in read_calls(zmx_log):
+        time.sleep(0.05)
+    assert read_calls(zmx_log) == ["claim quiet-alpha 60 50"]
+
+    mux.send(muxproto.close_frame(1))
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and "release quiet-alpha" not in read_calls(zmx_log):
+        time.sleep(0.05)
+    assert read_calls(zmx_log) == ["claim quiet-alpha 60 50", "release quiet-alpha"]
+
+
+def test_focus_zero_releases_pty_ownership(mux, zmx_log):
+    mux.open_session(1, "quiet-alpha", cols=80, rows=24)
+    mux.send(muxproto.release_focus_frame(1))
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and "release quiet-alpha" not in read_calls(zmx_log):
+        time.sleep(0.05)
+    assert read_calls(zmx_log) == ["claim quiet-alpha 80 24", "release quiet-alpha"]
+
+    # Closing after an explicit FOCUS(0, 0) release must not emit a duplicate release.
+    mux.send(muxproto.close_frame(1))
+    mux.collect(0.3)
+    assert read_calls(zmx_log) == ["claim quiet-alpha 80 24", "release quiet-alpha"]
+
+
+# ---------- framed pipe mode (`sync_frames=1` / `--framed`) ----------
+
+
+def test_framed_mode_ready_history_output_and_input_echo(
+    require_mux, zmx_log, attach_log, tmp_path, host
+):
+    client = MuxClient(
+        zmx_log, tmp_path, attach_log=attach_log,
+        extra_env={
+            **host.env(),
+            "FAKE_SYNC_FRAMES": "1",
+            "FAKE_HISTORY_ENABLED": "1",
+            "FAKE_ZMX_EPOCH": "4242",
+        },
+    )
+    try:
+        client.send(muxproto.open_frame(1, "echo-alpha"))
+        first = client.expect(lambda f: f.sid == 1)
+        assert first.type == muxproto.READY
+        ready = muxproto.decode_ready(first.payload)
+        assert ready.name == "echo-alpha"
+        assert ready.epoch == 4242
+        assert not ready.continued
+        assert not ready.sync
+
+        second = client.expect(lambda f: f.sid == 1)
+        assert second.type == muxproto.HISTORY_PAGE
+        assert json.loads(second.payload) == {
+            "status": "ok",
+            "anchor": "18446744073709551615",
+            "before": 0,
+            "next": 0,
+            "columns": 80,
+            "more": True,
+            "rows": [],
+        }
+
+        third = client.expect(lambda f: f.sid == 1)
+        assert third.type == OUT
+        assert third.payload == b"echo-alpha ready\n"
+
+        client.send(muxproto.input_frame(1, b"hello\x03"))
+        reply = client.expect(lambda f: f.type == OUT and f.sid == 1 and b"echo:hello\x03" in f.payload)
+        assert b"echo:hello\x03" in reply.payload
+        assert "framed echo-alpha" in read_calls(attach_log)
+    finally:
+        client.shutdown()
+
+
+def test_framed_mode_continued_and_unsupported_history_invariants(
+    require_mux, zmx_log, attach_log, tmp_path, host
+):
+    client = MuxClient(
+        zmx_log, tmp_path, attach_log=attach_log,
+        extra_env={
+            **host.env(),
+            "FAKE_SYNC_FRAMES": "1",
+            "FAKE_HISTORY_ENABLED": "1",
+            "FAKE_ZMX_EPOCH": "4242",
+            "FAKE_ZMX_OFFSET": "5000",
+        },
+    )
+    try:
+        ready = client.open_session(1, "quiet-alpha", epoch=4242, offset=1234)
+        assert ready.continued
+        assert not ready.sync
+        assert (ready.epoch, ready.offset, ready.replay_bytes) == (4242, 5000, 5000 - 1234)
+        meta_frame = client.expect(lambda f: f.type == muxproto.HISTORY_PAGE and f.sid == 1)
+        assert json.loads(meta_frame.payload) == {
+            "status": "ok",
+            "anchor": "0",
+            "before": 0,
+            "next": 0,
+            "columns": 80,
+            "more": False,
+            "rows": [],
+        }
+    finally:
+        client.shutdown()
+
+    no_history = MuxClient(
+        zmx_log, tmp_path, attach_log=attach_log,
+        extra_env={**host.env(), "FAKE_SYNC_FRAMES": "1"},
+    )
+    try:
+        no_history.open_session(1, "quiet-beta")
+        meta_frame = no_history.expect(lambda f: f.type == muxproto.HISTORY_PAGE and f.sid == 1)
+        assert json.loads(meta_frame.payload) == {
+            "status": "unsupported",
+            "anchor": "0",
+            "before": 0,
+            "next": 0,
+            "columns": 0,
+            "more": False,
+            "rows": [],
+        }
+    finally:
+        no_history.shutdown()
+
+
+def test_framed_mid_stream_sync_ordering_and_exact_snapshot(
+    require_mux, zmx_log, attach_log, tmp_path, host
+):
+    """Mid-stream SYNC (mode=RESUME_SYNC) must land strictly after all pre-sync
+    OUTPUT chunks, followed immediately by its HISTORY_PAGE metadata and exact
+    snapshot OUTPUT bytes."""
+    client = MuxClient(
+        zmx_log, tmp_path, attach_log=attach_log,
+        extra_env={
+            **host.env(),
+            "FAKE_SYNC_FRAMES": "1",
+            "FAKE_HISTORY_ENABLED": "1",
+            "FAKE_ZMX_EPOCH": "4242",
+        },
+    )
+    try:
+        client.send(muxproto.open_frame(1, "sync-big-alpha"))
+        slot_frames: list[muxproto.Frame] = []
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            frame = client.expect(lambda f: f.sid == 1, timeout=max(0.1, deadline - time.monotonic()))
+            slot_frames.append(frame)
+            if frame.type == OUT and b"after-sync-live\n" in frame.payload:
+                break
+
+        ready_indices = [i for i, f in enumerate(slot_frames) if f.type == muxproto.READY]
+        assert len(ready_indices) == 2, f"expected initial READY + SYNC READY, got {slot_frames}"
+        first_idx, sync_idx = ready_indices
+
+        # Initial READY -> HISTORY_PAGE -> pre-sync OUTPUT (20KB+ across chunks).
+        assert first_idx == 0
+        initial_ready = muxproto.decode_ready(slot_frames[0].payload)
+        assert initial_ready.mode == muxproto.RESUME_SNAPSHOT
+        assert not initial_ready.sync
+        assert initial_ready.offset == 100
+        assert initial_ready.replay_bytes == len(b"initial-screen\n")
+
+        assert slot_frames[1].type == muxproto.HISTORY_PAGE
+        assert json.loads(slot_frames[1].payload) == {
+            "status": "ok",
+            "anchor": "1001",
+            "before": 0,
+            "next": 0,
+            "columns": 80,
+            "more": True,
+            "rows": [],
+        }
+
+        pre_sync_frames = slot_frames[2:sync_idx]
+        assert pre_sync_frames and all(f.type == OUT for f in pre_sync_frames)
+        assert b"".join(f.payload for f in pre_sync_frames) == b"initial-screen\n" + (b"P" * 20000)
+
+        # Mid-stream SYNC -> HISTORY_PAGE -> exact snapshot + live OUTPUT.
+        sync_ready = muxproto.decode_ready(slot_frames[sync_idx].payload)
+        assert sync_ready.mode == muxproto.RESUME_SYNC
+        assert sync_ready.sync
+        assert not sync_ready.continued
+        assert (sync_ready.epoch, sync_ready.offset, sync_ready.replay_bytes, sync_ready.name) == (
+            4242, 500, len(b"SYNC-SNAPSHOT-PAYLOAD\n"), "sync-big-alpha"
+        )
+
+        assert slot_frames[sync_idx + 1].type == muxproto.HISTORY_PAGE
+        assert json.loads(slot_frames[sync_idx + 1].payload) == {
+            "status": "ok",
+            "anchor": "2002",
+            "before": 0,
+            "next": 0,
+            "columns": 100,
+            "more": True,
+            "rows": [],
+        }
+
+        post_sync_frames = slot_frames[sync_idx + 2:]
+        assert post_sync_frames and all(f.type == OUT for f in post_sync_frames)
+        assert b"".join(f.payload for f in post_sync_frames) == (
+            b"SYNC-SNAPSHOT-PAYLOAD\n" + b"after-sync-live\n"
+        )
+    finally:
+        client.shutdown()
+
+
+def test_framed_preview_sync_then_settled_sync(
+    require_mux, zmx_log, attach_log, tmp_path, host
+):
+    client = MuxClient(
+        zmx_log, tmp_path, attach_log=attach_log,
+        extra_env={
+            **host.env(),
+            "FAKE_SYNC_FRAMES": "1",
+            "FAKE_HISTORY_ENABLED": "1",
+            "FAKE_ZMX_EPOCH": "4242",
+        },
+    )
+    try:
+        client.send(muxproto.open_frame(1, "sync-preview-alpha"))
+        slot_frames: list[muxproto.Frame] = []
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            frame = client.expect(lambda f: f.sid == 1, timeout=max(0.1, deadline - time.monotonic()))
+            slot_frames.append(frame)
+            if frame.type == OUT and b"after-sync-live\n" in frame.payload:
+                break
+
+        ready_indices = [i for i, f in enumerate(slot_frames) if f.type == muxproto.READY]
+        assert len(ready_indices) == 3
+        _, preview_idx, settled_idx = ready_indices
+
+        preview_ready = muxproto.decode_ready(slot_frames[preview_idx].payload)
+        assert preview_ready.sync and preview_ready.offset == 200
+        assert json.loads(slot_frames[preview_idx + 1].payload) == {
+            "status": "ok",
+            "anchor": "0",
+            "before": 0,
+            "next": 0,
+            "columns": 80,
+            "more": False,
+            "rows": [],
+        }
+        assert b"".join(f.payload for f in slot_frames[preview_idx + 2:settled_idx]) == b"PREVIEW-SNAP\n"
+
+        settled_ready = muxproto.decode_ready(slot_frames[settled_idx].payload)
+        assert settled_ready.sync and settled_ready.offset == 500
+        assert json.loads(slot_frames[settled_idx + 1].payload) == {
+            "status": "ok",
+            "anchor": "2002",
+            "before": 0,
+            "next": 0,
+            "columns": 100,
+            "more": True,
+            "rows": [],
+        }
+    finally:
+        client.shutdown()
+
+
+def test_framed_flooding_session_does_not_starve_a_quiet_one(
+    require_mux, zmx_log, attach_log, tmp_path, host
+):
+    slow_client = MuxClient(
+        zmx_log, tmp_path, read_chunk=8192, read_pause_s=0.02,
+        attach_log=attach_log,
+        extra_env={**host.env(), "FAKE_SYNC_FRAMES": "1"},
+    )
+    try:
+        slow_client.open_session(1, "flood-alpha")
+        slow_client.open_session(2, "beat-beta")
+
+        frames = slow_client.collect(3.0)
+        beats = [f for f in frames if f.type == OUT and f.sid == 2 and b"beat" in f.payload]
+        flood_frames = [f for f in frames if f.type == OUT and f.sid == 1]
+        flooded = sum(len(f.payload) for f in flood_frames)
+
+        assert flooded > 64 * 1024, f"framed flood was throttled to a crawl ({flooded} bytes)"
+        assert max(len(f.payload) for f in flood_frames) <= MAX_OUTPUT_FRAME
+        assert len(beats) >= 10, f"framed quiet session starved: only {len(beats)} beats"
+        attach_calls = read_calls(attach_log)
+        assert "framed flood-alpha" in attach_calls
+        assert "framed beat-beta" in attach_calls
+    finally:
+        slow_client.shutdown()
+
+
+def test_framed_exiting_session_drains_output_before_ended(
+    require_mux, zmx_log, attach_log, tmp_path, host
+):
+    client = MuxClient(
+        zmx_log, tmp_path, attach_log=attach_log,
+        extra_env={**host.env(), "FAKE_SYNC_FRAMES": "1"},
+    )
+    try:
+        client.send(muxproto.open_frame(1, "die-alpha"))
+        slot_frames: list[muxproto.Frame] = []
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            frame = client.expect(lambda f: f.sid == 1, timeout=max(0.1, deadline - time.monotonic()))
+            slot_frames.append(frame)
+            if frame.type == muxproto.ENDED:
+                break
+        types = [f.type for f in slot_frames]
+        assert types == [muxproto.READY, muxproto.HISTORY_PAGE, OUT, muxproto.ENDED]
+        assert slot_frames[2].payload == b"die-alpha ready\n"
+    finally:
+        client.shutdown()
+
+
+def test_framed_corrupt_stream_ends_only_the_bad_slot(
+    require_mux, zmx_log, attach_log, tmp_path, host
+):
+    client = MuxClient(
+        zmx_log, tmp_path, attach_log=attach_log,
+        extra_env={**host.env(), "FAKE_SYNC_FRAMES": "1"},
+    )
+    try:
+        client.open_session(2, "beat-survivor")
+        client.send(muxproto.open_frame(1, "sync-corrupt-bad"))
+        client.expect(lambda f: f.type == muxproto.ENDED and f.sid == 1)
+        frames = client.collect(0.5)
+        assert b"beat" in output_of(frames, 2)
+        assert not [f for f in frames if f.type == muxproto.ENDED and f.sid == 2]
+    finally:
+        client.shutdown()
+
+
+def test_framed_bulk_stat_cache_enables_framed_without_probing(
+    require_mux, zmx_log, attach_log, stat_log, tmp_path, host
+):
+    host._write(
+        host.stat_file,
+        "name=quiet-alpha pid=1 cols=80 rows=24 owners=1 mirrors=0 bound=1 "
+        "output_seq=1 epoch=4242 stream_start=0 stream_end=5000 history_pages=1 sync_frames=1\n",
+    )
+    client = MuxClient(
+        zmx_log, tmp_path, attach_log=attach_log, stat_log=stat_log,
+        extra_env={**host.env(), "FAKE_ZMX_EPOCH": "4242", "FAKE_ZMX_OFFSET": "5000"},
+    )
+    try:
+        wait_for_warm_stat_cache(stat_log)
+        ready = client.open_session(1, "quiet-alpha", epoch=4242, offset=1234)
+        assert ready.continued
+        assert stat_probes(stat_log) == []
+        assert "framed quiet-alpha" in read_calls(attach_log)
+    finally:
+        client.shutdown()
+
+
+def test_transient_empty_stat_probe_retries_before_downgrading(
+    require_mux, zmx_log, attach_log, stat_log, tmp_path, host
+):
+    client = MuxClient(
+        zmx_log, tmp_path, attach_log=attach_log, stat_log=stat_log,
+        extra_env={
+            **host.env(),
+            "FAKE_ZMX_FLAKY_STAT": str(tmp_path / "flaky-stat.once"),
+            "FAKE_SYNC_FRAMES": "1",
+            "FAKE_ZMX_EPOCH": "4242",
+            "FAKE_ZMX_OFFSET": "5000",
+        },
+    )
+    try:
+        ready = client.open_session(1, "quiet-alpha", epoch=4242, offset=1234)
+        assert ready.continued
+        assert "framed quiet-alpha" in read_calls(attach_log)
+        assert stat_probes(stat_log) == ["stat quiet-alpha", "stat quiet-alpha"]
+    finally:
+        client.shutdown()
+
+
+def test_framed_disconnect_leaves_no_orphan_processes(
+    require_mux, zmx_log, attach_log, tmp_path, host
+):
+    client = MuxClient(
+        zmx_log, tmp_path, attach_log=attach_log,
+        extra_env={**host.env(), "FAKE_SYNC_FRAMES": "1"},
+    )
+    try:
+        client.open_session(1, "linger-alpha")
+        client.open_session(2, "linger-beta")
+        client.expect(lambda f: f.type == OUT and f.sid == 2)
+        assert pgid_process_count(client.pgid) >= 3
+
+        client.close_stdin()
+        assert client.wait(timeout=5.0) is not None
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and pgid_process_count(client.pgid) > 0:
+            time.sleep(0.05)
+        assert pgid_process_count(client.pgid) == 0
     finally:
         client.shutdown()

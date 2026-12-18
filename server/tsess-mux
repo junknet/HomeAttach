@@ -53,6 +53,7 @@ import sys
 import termios
 import time
 import tty
+from collections import deque
 from pathlib import Path
 
 # client -> mux
@@ -78,6 +79,14 @@ CONTROL_SLOT = 0
 # READY modes, mirroring zmx's ResumeStatus.
 RESUME_SNAPSHOT = 0
 RESUME_CONTINUED = 1
+RESUME_SYNC = 2
+
+# Binary stdout framing used by `zmx attach --framed` when `sync_frames=1`.
+FRAMED_HEADER = struct.Struct(">BI")
+FRAMED_STATUS = struct.Struct(">BQQQQHB")
+FRAMED_READY = 0x01
+FRAMED_SYNC = 0x02
+FRAMED_OUTPUT = 0x03
 
 # `| epoch:8 | offset:8 | tail_rows:4 | cols:2 | rows:2 |` before the session name in OPEN.
 OPEN_HEADER = struct.Struct(">QQIHH")
@@ -262,6 +271,21 @@ def stat_sequence(fields: dict[str, str]) -> int:
         return 0
 
 
+def parse_capabilities(fields: dict[str, str] | None) -> tuple[bool, bool, bool] | None:
+    """Decode (resumable, history_supported, sync_frames) from `zmx stat` fields."""
+    if not fields or "epoch" not in fields:
+        return None
+    try:
+        int(fields["epoch"])
+    except ValueError:
+        return None
+    return (
+        True,
+        fields.get("history_pages") == "1",
+        fields.get("sync_frames") == "1",
+    )
+
+
 class SessionStatus:
     """The host's session list and per-session activity, on the control slot.
 
@@ -285,6 +309,7 @@ class SessionStatus:
         # The last poll's raw fields, and when it landed. Opening a session reads
         # them instead of probing the daemon itself; see [capabilities].
         self.stats: dict[str, dict[str, str]] = {}
+        self.known_stats: dict[str, dict[str, str]] = {}
         self.stats_at = 0.0
         self.stat_job: BackgroundCommand | None = None
         self.list_job: BackgroundCommand | None = None
@@ -299,8 +324,8 @@ class SessionStatus:
         """An attached session just produced bytes — no poll can beat this."""
         self.active.add(name)
 
-    def capabilities(self, name: str) -> tuple[bool, bool] | None:
-        """What the last poll saw of [name]'s daemon: (resumable, history pages).
+    def capabilities(self, name: str) -> tuple[bool, bool, bool] | None:
+        """What the last poll saw of [name]'s daemon: (resumable, history, sync_frames).
 
         None means "go ask it yourself". Only a line that actually carried an
         `epoch` proves anything: the field arrived with the resume patches, so a
@@ -316,10 +341,14 @@ class SessionStatus:
         """
         if time.monotonic() - self.stats_at > STAT_CACHE_MAX_AGE_S:
             return None
-        fields = self.stats.get(name)
-        if fields is None or "epoch" not in fields:
-            return None
-        return True, fields.get("history_pages") == "1"
+        return parse_capabilities(self.stats.get(name))
+
+    def last_known_capabilities(self, name: str) -> tuple[bool, bool, bool] | None:
+        """Fallback capabilities seen earlier, used only when a direct probe is empty."""
+        return (
+            parse_capabilities(self.stats.get(name))
+            or parse_capabilities(self.known_stats.get(name))
+        )
 
     def fds(self) -> list[int]:
         return [job.fd for job in (self.stat_job, self.list_job) if job is not None]
@@ -340,6 +369,9 @@ class SessionStatus:
         sessions = parse_stat(job.text)
         self.stats = sessions
         self.stats_at = time.monotonic()
+        for name, fields in sessions.items():
+            if parse_capabilities(fields) is not None:
+                self.known_stats[name] = fields
         sequences = {name: stat_sequence(f) for name, f in sessions.items()}
         for name, sequence in sequences.items():
             previous = self.sequences.get(name)
@@ -412,21 +444,28 @@ class SessionStatus:
 
 
 class Session:
-    """One attached session: its mirror client, its pty, and its backlog."""
+    """One attached session: its mirror client, its transport, and its backlog."""
 
-    def __init__(self, sid: int, name: str, proc: subprocess.Popen, master_fd: int,
-                 err_fd: int):
+    def __init__(self, sid: int, name: str, proc: subprocess.Popen, read_fd: int,
+                 err_fd: int, *, stdin_fd: int | None = None, framed: bool = False):
         self.sid = sid
         self.name = name
         self.proc = proc
-        self.master_fd = master_fd
-        # zmx reports what it did with the resume request here. Kept off the pty
-        # deliberately: stdout is the terminal stream, and a control line in it
-        # would be rendered as terminal output on the phone.
+        self.framed = framed
+        self.read_fd = read_fd
+        self.stdin_fd = read_fd if stdin_fd is None else stdin_fd
+        self.read_open = True
+        self.stdin_open = True
+        self.eof = False
+        # zmx reports what it did with the resume request here in legacy PTY mode,
+        # and diagnostic logs in framed mode.
         self.err_fd = err_fd
         self.err_open = True
         self.errbuf = bytearray()
         self.outbuf = bytearray()
+        self.framed_buf = bytearray()
+        self.out_frames: deque[tuple[int, bytes]] = deque()
+        self.out_buffered_bytes = 0
         # Nothing may leave for the client until READY says whether what follows
         # continues its screen or replaces it.
         self.ready_sent = False
@@ -441,6 +480,8 @@ class Session:
 
     @property
     def backlogged(self) -> bool:
+        if self.framed:
+            return self.out_buffered_bytes >= SESSION_BUFFER_LIMIT
         return len(self.outbuf) >= SESSION_BUFFER_LIMIT
 
 
@@ -538,8 +579,8 @@ class Mux:
 
     # ---------- sessions ----------
 
-    def daemon_capabilities(self, name: str) -> tuple[bool, bool]:
-        """Whether this daemon can resume, and whether it serves history pages.
+    def daemon_capabilities(self, name: str) -> tuple[bool, bool, bool]:
+        """Whether this daemon can resume, serves history pages, and emits sync frames.
 
         A daemon older than the resume patches ignores the init message that
         asks for one, and a mirror it never registered as a mirror is a client
@@ -556,19 +597,33 @@ class Mux:
         cached = self.status.capabilities(name)
         if cached is not None:
             return cached
-        try:
-            out = subprocess.run(
-                self.zmx + ["stat", name], capture_output=True, text=True,
-                env=self.zmx_env, timeout=DAEMON_PROBE_TIMEOUT_S,
-            ).stdout
-        except (OSError, subprocess.SubprocessError):
-            return False, False
+
+        def probe() -> str | None:
+            try:
+                return subprocess.run(
+                    self.zmx + ["stat", name], capture_output=True, text=True,
+                    env=self.zmx_env, timeout=DAEMON_PROBE_TIMEOUT_S,
+                ).stdout
+            except (OSError, subprocess.SubprocessError):
+                return None
+
+        out = probe()
+        if out is not None and not out.strip():
+            # Transient empty output (e.g. socket contention): retry once before
+            # giving up or falling back to a previous poll's fields.
+            time.sleep(0.05)
+            out = probe()
+        if out is None or not out.strip():
+            fallback = self.status.last_known_capabilities(name)
+            if fallback is not None:
+                return fallback
+            return False, False, False
+
         fields = dict(field.split("=", 1) for field in out.split() if "=" in field)
-        try:
-            int(fields["epoch"])
-        except (KeyError, ValueError):
-            return False, False
-        return True, fields.get("history_pages") == "1"
+        caps = parse_capabilities(fields)
+        if caps is None:
+            return False, False, False
+        return caps
 
     def open_session(self, sid: int, payload: bytes) -> None:
         if sid == 0:
@@ -593,21 +648,15 @@ class Mux:
             return
 
         previous = self.sessions.get(sid)
+        was_claimed = False
         if previous is not None:
             if previous.name != name or epoch != 0 or offset != 0:
                 self.queue(ERROR, sid, b"session slot already in use")
                 return
+            was_claimed = previous.claimed
             self.teardown(previous)
 
-        master_fd, slave_fd = pty.openpty()
-        # Raw, and this is not optional: in canonical mode the pty holds input
-        # until a newline, so arrow keys and Ctrl-C never reach the session, and
-        # with ECHO on every keystroke comes back twice — once from the pty and
-        # once from the session itself.
-        try:
-            tty.setraw(slave_fd, termios.TCSANOW)
-        except termios.error:
-            pass
+        claimed = was_claimed
         if cols > 0 and rows > 0:
             # Take the size before the host draws anything, so the picture it
             # sends is made for the geometry it will be shown at. Without this a
@@ -617,36 +666,87 @@ class Mux:
             # content, which the next output overwrites. The client claims this
             # size a frame later anyway - this only stops it being late.
             self.run_blocking(["claim", name, str(cols), str(rows)])
+            claimed = True
 
-        resumable, history_supported = self.daemon_capabilities(name)
+        resumable, history_supported, sync_frames = self.daemon_capabilities(name)
+        framed = resumable and sync_frames
         attach_args = ["attach", "--mirror"]
         if resumable:
             attach_args += ["--resume", f"{epoch}:{offset}", "--tail", str(tail_rows)]
         if history_supported:
             attach_args.append("--history-pages")
+        if framed:
+            attach_args.append("--framed")
         attach_args.append(name)
 
-        err_r, err_w = os.pipe()
-        try:
-            proc = subprocess.Popen(
-                self.zmx + attach_args,
-                stdin=slave_fd, stdout=slave_fd, stderr=err_w,
-                env=self.zmx_env, close_fds=True,
+        if framed:
+            try:
+                proc = subprocess.Popen(
+                    self.zmx + attach_args,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=self.zmx_env,
+                    close_fds=True,
+                )
+            except OSError as exc:
+                if claimed and not was_claimed:
+                    self.run_detached(["release", name])
+                self.queue(ERROR, sid, f"cannot attach: {exc}".encode())
+                return
+            assert (
+                proc.stdin is not None
+                and proc.stdout is not None
+                and proc.stderr is not None
             )
-        except OSError as exc:
-            for fd in (master_fd, slave_fd, err_r, err_w):
-                os.close(fd)
-            self.queue(ERROR, sid, f"cannot attach: {exc}".encode())
-            return
-        os.close(slave_fd)
-        os.close(err_w)
-        os.set_blocking(master_fd, False)
-        os.set_blocking(err_r, False)
+            stdin_fd = proc.stdin.fileno()
+            read_fd = proc.stdout.fileno()
+            err_fd = proc.stderr.fileno()
+            os.set_blocking(stdin_fd, False)
+            os.set_blocking(read_fd, False)
+            os.set_blocking(err_fd, False)
+            session = Session(
+                sid, name, proc, read_fd, err_fd,
+                stdin_fd=stdin_fd, framed=True,
+            )
+        else:
+            master_fd, slave_fd = pty.openpty()
+            # Raw, and this is not optional: in canonical mode the pty holds input
+            # until a newline, so arrow keys and Ctrl-C never reach the session, and
+            # with ECHO on every keystroke comes back twice — once from the pty and
+            # once from the session itself.
+            try:
+                tty.setraw(slave_fd, termios.TCSANOW)
+            except termios.error:
+                pass
+            err_r, err_w = os.pipe()
+            try:
+                proc = subprocess.Popen(
+                    self.zmx + attach_args,
+                    stdin=slave_fd, stdout=slave_fd, stderr=err_w,
+                    env=self.zmx_env, close_fds=True,
+                )
+            except OSError as exc:
+                for fd in (master_fd, slave_fd, err_r, err_w):
+                    os.close(fd)
+                if claimed and not was_claimed:
+                    self.run_detached(["release", name])
+                self.queue(ERROR, sid, f"cannot attach: {exc}".encode())
+                return
+            os.close(slave_fd)
+            os.close(err_w)
+            os.set_blocking(master_fd, False)
+            os.set_blocking(err_r, False)
+            session = Session(
+                sid, name, proc, master_fd, err_r,
+                stdin_fd=master_fd, framed=False,
+            )
 
-        # READY waits for zmx to say what it did; see [read_session_err]. Until
-        # then the slot is not in turn_order, so none of its output can precede
-        # the answer the client needs in order to interpret it.
-        session = Session(sid, name, proc, master_fd, err_r)
+        # READY waits for zmx to say what it did; see [read_session_err] and
+        # [parse_framed]. Until then the slot is not in turn_order, so none of
+        # its output can precede the answer the client needs in order to
+        # interpret it.
+        session.claimed = claimed
         session.history_supported = history_supported
         self.sessions[sid] = session
         if not resumable:
@@ -757,7 +857,7 @@ class Mux:
 
     def write_to_session(self, session: Session, data: bytes) -> None:
         try:
-            os.write(session.master_fd, data)
+            os.write(session.stdin_fd, data)
         except OSError:
             # The session is going away; its EOF will report ENDED on its own.
             pass
@@ -767,6 +867,13 @@ class Mux:
             self.queue(ERROR, session.sid, b"focus payload must be cols,rows")
             return
         cols, rows = struct.unpack(">HH", payload)
+        if cols == 0 and rows == 0:
+            session.claimed = False
+            self.run_detached(["release", session.name])
+            return
+        if cols == 0 or rows == 0:
+            self.queue(ERROR, session.sid, b"focus cols and rows must both be positive or zero")
+            return
         session.claimed = True
         self.run_detached(["claim", session.name, str(cols), str(rows)])
 
@@ -779,14 +886,18 @@ class Mux:
         self.cancel_history(session)
         self.sessions.pop(session.sid, None)
         if session.sid in self.turn_order:
-            self.turn_order.remove(session.sid)
+            idx = self.turn_order.index(session.sid)
+            self.turn_order.pop(idx)
+            if idx < self.turn_index:
+                self.turn_index -= 1
         # Anything still buffered belongs to a session the client has let go of.
         session.outbuf.clear()
+        session.out_frames.clear()
+        session.out_buffered_bytes = 0
+        session.framed_buf.clear()
         self.close_err(session)
-        try:
-            os.close(session.master_fd)
-        except OSError:
-            pass
+        self.close_stdin(session)
+        self.close_read(session)
         self.stop_process(session.proc)
 
     def stop_process(self, proc: subprocess.Popen) -> None:
@@ -854,7 +965,27 @@ class Mux:
             sid = self.turn_order[self.turn_index]
             self.turn_index += 1
             session = self.sessions.get(sid)
-            if session is None or not session.outbuf:
+            if session is None:
+                continue
+            if session.framed:
+                if not session.out_frames:
+                    if session.eof:
+                        self.queue(ENDED, sid, b"session ended")
+                        self.teardown(session)
+                    continue
+                while session.out_frames and session.out_frames[0][0] != OUTPUT:
+                    frame_type, payload = session.out_frames.popleft()
+                    session.out_buffered_bytes -= len(payload)
+                    self.queue(frame_type, sid, payload)
+                if session.out_frames:
+                    frame_type, payload = session.out_frames.popleft()
+                    session.out_buffered_bytes -= len(payload)
+                    self.queue(frame_type, sid, payload)
+                if session.eof and not session.out_frames:
+                    self.queue(ENDED, sid, b"session ended")
+                    self.teardown(session)
+                continue
+            if not session.outbuf:
                 continue
             take = bytes(session.outbuf[:CHUNK_BYTES])
             del session.outbuf[:len(take)]
@@ -877,10 +1008,12 @@ class Mux:
         return True
 
     def read_session_err(self, session: Session) -> None:
-        """zmx's control channel: one `zmx-resume` line, then whatever it logs.
+        """zmx's stderr channel: one `zmx-resume` line in legacy PTY mode, plus logs.
 
-        The resume line is what READY is waiting on, so this is also where a
-        session becomes eligible to send output at all.
+        In legacy PTY mode the resume line is what READY is waiting on, so this
+        is also where a session becomes eligible to send output at all. In
+        framed mode READY arrives strictly ordered on stdout, so stderr only
+        carries diagnostics.
         """
         try:
             data = os.read(session.err_fd, 4096)
@@ -889,11 +1022,17 @@ class Mux:
         except OSError:
             data = b""
         if not data:
-            # zmx closed its control channel. If it never answered, it is too old
-            # to know about resuming, and a stream that cannot say otherwise has
-            # to be read as a snapshot.
+            if session.framed and session.errbuf.strip():
+                print(
+                    f"tsess-mux: {session.name}: {session.errbuf.decode('utf-8', 'replace')}",
+                    file=sys.stderr,
+                )
+                session.errbuf.clear()
+            # zmx closed its control channel. In legacy PTY mode, if it never
+            # answered, it is too old to know about resuming, and a stream that
+            # cannot say otherwise has to be read as a snapshot.
             self.close_err(session)
-            if not session.ready_sent:
+            if not session.framed and not session.ready_sent:
                 self.send_ready(session, RESUME_SNAPSHOT, 0, 0)
                 session.history_supported = False
                 self.history_response(session, "unsupported", "0", 0)
@@ -903,6 +1042,13 @@ class Mux:
         while b"\n" in session.errbuf:
             line, _, rest = session.errbuf.partition(b"\n")
             session.errbuf = bytearray(rest)
+            if session.framed:
+                if line.strip():
+                    print(
+                        f"tsess-mux: {session.name}: {line.decode('utf-8', 'replace')}",
+                        file=sys.stderr,
+                    )
+                continue
             match = RESUME_LINE.search(line)
             if match and not session.ready_sent:
                 mode = (RESUME_CONTINUED if match.group(1) == b"continued"
@@ -921,9 +1067,121 @@ class Mux:
             return
         session.err_open = False
         try:
-            os.close(session.err_fd)
+            if session.framed and session.proc.stderr is not None:
+                session.proc.stderr.close()
+            else:
+                os.close(session.err_fd)
         except OSError:
             pass
+
+    def close_stdin(self, session: Session) -> None:
+        if not session.stdin_open:
+            return
+        session.stdin_open = False
+        if session.framed and session.proc.stdin is not None:
+            try:
+                session.proc.stdin.close()
+            except OSError:
+                pass
+
+    def close_read(self, session: Session) -> None:
+        if not session.read_open:
+            return
+        session.read_open = False
+        try:
+            if session.framed and session.proc.stdout is not None:
+                session.proc.stdout.close()
+            elif not session.framed:
+                os.close(session.read_fd)
+        except OSError:
+            pass
+
+    def build_framed_history_metadata(
+        self, session: Session, anchor: int, columns: int, more: bool
+    ) -> bytes:
+        if session.history_supported and columns > 0:
+            session.history_columns = columns
+            response = {
+                "status": "ok",
+                "anchor": str(anchor),
+                "before": 0,
+                "next": 0,
+                "columns": columns,
+                "more": more,
+                "rows": [],
+            }
+        else:
+            response = {
+                "status": "unsupported",
+                "anchor": "0",
+                "before": 0,
+                "next": 0,
+                "columns": 0,
+                "more": False,
+                "rows": [],
+            }
+        return json.dumps(response, separators=(",", ":")).encode("utf-8")
+
+    def enqueue_framed(self, session: Session, frame_type: int, payload: bytes) -> None:
+        session.out_frames.append((frame_type, payload))
+        session.out_buffered_bytes += len(payload)
+
+    def fail_framed(self, session: Session, reason: str) -> None:
+        print(
+            f"tsess-mux: {session.name}: framed protocol error: {reason}",
+            file=sys.stderr,
+        )
+        self.queue(ENDED, session.sid, b"framed protocol error")
+        self.teardown(session)
+
+    def parse_framed(self, session: Session) -> None:
+        buf = session.framed_buf
+        while len(buf) >= FRAMED_HEADER.size:
+            tag, length = FRAMED_HEADER.unpack_from(buf, 0)
+            if length > MAX_PAYLOAD:
+                self.fail_framed(session, f"oversized frame ({length} bytes)")
+                return
+            end = FRAMED_HEADER.size + length
+            if len(buf) < end:
+                return
+            payload = bytes(buf[FRAMED_HEADER.size:end])
+            del buf[:end]
+
+            if tag in (FRAMED_READY, FRAMED_SYNC):
+                if len(payload) != FRAMED_STATUS.size:
+                    self.fail_framed(
+                        session,
+                        f"invalid status length ({len(payload)} != {FRAMED_STATUS.size})",
+                    )
+                    return
+                mode, epoch, offset, replay_bytes, anchor, columns, more = (
+                    FRAMED_STATUS.unpack(payload)
+                )
+                ready_payload = (
+                    READY_HEADER.pack(mode, epoch, offset, replay_bytes)
+                    + session.name.encode("utf-8")
+                )
+                self.enqueue_framed(session, READY, ready_payload)
+                self.enqueue_framed(
+                    session,
+                    HISTORY_PAGE,
+                    self.build_framed_history_metadata(
+                        session, anchor, columns, bool(more)
+                    ),
+                )
+                session.ready_sent = True
+                if session.sid not in self.turn_order:
+                    self.turn_order.append(session.sid)
+            elif tag == FRAMED_OUTPUT:
+                if payload:
+                    self.status.note_output(session.name)
+                    for start in range(0, len(payload), CHUNK_BYTES):
+                        self.enqueue_framed(
+                            session, OUTPUT, payload[start:start + CHUNK_BYTES]
+                        )
+            else:
+                self.fail_framed(session, f"unknown tag 0x{tag:02x}")
+                return
 
     def send_ready(self, session: Session, mode: int, epoch: int, offset: int,
                    replay_bytes: int = 0) -> None:
@@ -939,13 +1197,57 @@ class Mux:
         now = time.monotonic()
         for session in list(self.sessions.values()):
             if not session.ready_sent and now >= session.ready_deadline:
-                self.send_ready(session, RESUME_SNAPSHOT, 0, 0)
-                session.history_supported = False
-                self.history_response(session, "unsupported", "0", 0)
+                if session.framed:
+                    self.enqueue_framed(
+                        session,
+                        READY,
+                        READY_HEADER.pack(RESUME_SNAPSHOT, 0, 0, 0)
+                        + session.name.encode("utf-8"),
+                    )
+                    session.history_supported = False
+                    self.enqueue_framed(
+                        session,
+                        HISTORY_PAGE,
+                        self.build_framed_history_metadata(session, 0, 0, False),
+                    )
+                    session.ready_sent = True
+                    if session.sid not in self.turn_order:
+                        self.turn_order.append(session.sid)
+                else:
+                    self.send_ready(session, RESUME_SNAPSHOT, 0, 0)
+                    session.history_supported = False
+                    self.history_response(session, "unsupported", "0", 0)
+
+    def read_framed_session(self, session: Session) -> None:
+        try:
+            data = os.read(session.read_fd, 65536)
+        except BlockingIOError:
+            return
+        except OSError:
+            data = b""
+        if not data:
+            self.close_read(session)
+            if session.framed_buf:
+                print(
+                    f"tsess-mux: {session.name}: truncated framed stream "
+                    f"({len(session.framed_buf)} bytes)",
+                    file=sys.stderr,
+                )
+                session.framed_buf.clear()
+            session.eof = True
+            if not session.out_frames:
+                self.queue(ENDED, session.sid, b"session ended")
+                self.teardown(session)
+            return
+        session.framed_buf.extend(data)
+        self.parse_framed(session)
 
     def read_session(self, session: Session) -> None:
+        if session.framed:
+            self.read_framed_session(session)
+            return
         try:
-            data = os.read(session.master_fd, CHUNK_BYTES)
+            data = os.read(session.read_fd, CHUNK_BYTES)
         except BlockingIOError:
             return
         except OSError as exc:
@@ -980,11 +1282,12 @@ class Mux:
                     session.history_job.fd for session in self.sessions.values()
                     if session.history_job is not None
                 )
-                # A backlogged session is not read: its pty fills up and the
-                # writer blocks, which is the backpressure that keeps one noisy
-                # terminal from being buffered at everyone else's expense.
+                # A backlogged session is not read: its pty or pipe fills up and
+                # the writer blocks, which is the backpressure that keeps one
+                # noisy terminal from being buffered at everyone else's expense.
                 read_fds.extend(
-                    s.master_fd for s in self.sessions.values() if not s.backlogged
+                    s.read_fd for s in self.sessions.values()
+                    if s.read_open and not s.backlogged
                 )
                 read_fds.extend(
                     s.err_fd for s in self.sessions.values() if s.err_open
@@ -1023,7 +1326,8 @@ class Mux:
                     if session.err_open and session.err_fd in readable:
                         self.read_session_err(session)
                 for session in list(self.sessions.values()):
-                    if session.master_fd in readable:
+                    if (session.sid in self.sessions and session.read_open
+                            and session.read_fd in readable):
                         self.read_session(session)
                 self.expire_pending_ready()
                 self.pump_history(readable)
