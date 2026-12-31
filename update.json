@@ -1,8 +1,8 @@
 {
-  "versionCode": 21,
-  "versionName": "1.6.0",
-  "apkUrl": "https://github.com/junknet/HomeAttach/releases/download/v1.6.0/app-release.apk",
-  "sha256": "5e4304ed3bdf5a0c0fe41772303d06bf55c15384b88b1f631c934856b4c5c09e",
+  "versionCode": 22,
+  "versionName": "1.6.1",
+  "apkUrl": "https://github.com/junknet/HomeAttach/releases/download/v1.6.1/app-release.apk",
+  "sha256": "1e0f753e24cbb9adff1c730587ed3426478803e5c77ce66f7d7398a7432ccc33",
   "sizeBytes": 28996416,
   "notes": "修复语音输入夹带换行时被当成 Enter 自动提交；修复弹出键盘后 codex 等终端程序出现重影、状态栏重复；电脑端抢回终端尺寸后，在手机上点按、打字或回到 App 会自动恢复正确画面。"
 }
