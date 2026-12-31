@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.inputmethod.EditorInfo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.homeattach.app.ssh.MuxHistoryPage
@@ -286,6 +287,28 @@ class RemoteTerminalRenderingTest {
             }
         }
         failure.get()?.let { throw it }
+    }
+
+    @Test
+    fun dictatedNewlinesNeverPressEnterButTheEnterKeyDoes() = onMain {
+        val ime = terminalView.onCreateInputConnection(EditorInfo())
+        fun sentBy(input: () -> Unit): String {
+            receivedInput.clear()
+            input()
+            return receivedInput.fold(ByteArray(0)) { all, part -> all + part }.toString(Charsets.UTF_8)
+        }
+
+        assertEquals("帮我看下日志", sentBy { ime.commitText("帮我看下日志\n", 1) })
+        assertEquals("第一句 第二句", sentBy { ime.commitText("第一句\n第二句\n", 1) })
+        assertEquals("语音结果", sentBy {
+            ime.setComposingText("语音", 1)
+            ime.setComposingText("语音结果\n", 1)
+            ime.finishComposingText()
+        })
+        assertEquals("\r", sentBy { ime.commitText("\n", 1) })
+        assertEquals("\r", sentBy {
+            terminalView.onKeyDown(KeyEvent.KEYCODE_ENTER, KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+        })
     }
 
     private fun saveTerminalScreenshot(filename: String) {

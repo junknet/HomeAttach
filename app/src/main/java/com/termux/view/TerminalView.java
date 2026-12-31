@@ -548,7 +548,8 @@ public final class TerminalView extends View {
                 if (TERMINAL_VIEW_KEY_LOGGING_ENABLED) mClient.logInfo(LOG_TAG, "IME: finishComposingText()");
                 super.finishComposingText();
 
-                sendTextToTerminal(getEditable());
+                // Finishing a composition is never the Enter key; see ImeText.
+                sendTextToTerminal(ImeText.withoutNewlines(getEditable()));
                 getEditable().clear();
                 if (mImePreeditListener != null) mImePreeditListener.accept("");
                 return true;
@@ -564,7 +565,8 @@ public final class TerminalView extends View {
                 if (mEmulator == null) return true;
 
                 Editable content = getEditable();
-                sendTextToTerminal(content);
+                // Dictated newlines must not press Enter; see ImeText.
+                sendTextToTerminal(ImeText.forCommit(content));
                 content.clear();
                 if (mImePreeditListener != null) mImePreeditListener.accept("");
                 return true;
