@@ -311,6 +311,79 @@ class RemoteTerminalRenderingTest {
         })
     }
 
+    /** Draws the way inline TUIs do: rows addressed absolutely, on the grid the host believes in. */
+    private fun drawComposer(rows: Int, label: String) {
+        val bytes = ("\u001b[${rows - 1};1H\u001b[K> $label" + "\u001b[$rows;1H\u001b[Kstatus $label").toByteArray()
+        terminal.session.emulator.append(bytes, bytes.size)
+        terminalView.onScreenUpdated()
+    }
+
+    private fun toggleKeyboard(insetPx: Int) {
+        terminalView.setKeyboardInset(insetPx)
+        terminalView.layout(0, 0, 800, 480 - insetPx)
+    }
+
+    @Test
+    fun keyboardCoversTheGridInsteadOfShorteningIt() = onMain {
+        val emulator = terminal.session.emulator
+        val rows = emulator.mRows
+        val body = (1..rows * 2).joinToString("\r\n") { "line $it" }.toByteArray()
+        emulator.append(body, body.size)
+        terminalView.onScreenUpdated()
+        drawComposer(rows, "before")
+
+        toggleKeyboard(200)
+        assertEquals("the keyboard must not change the rows the host draws for", rows, emulator.mRows)
+        assertTrue(terminalView.visibleRows < rows)
+        assertEquals("the live bottom stays above the keyboard", rows - terminalView.visibleRows, terminalView.topRow)
+        for (draft in listOf("draft one", "draft two", "after")) drawComposer(rows, draft)
+
+        toggleKeyboard(0)
+        assertEquals(rows, emulator.mRows)
+        assertEquals(0, terminalView.topRow)
+        val text = emulator.screen.transcriptText
+        assertEquals(1, Regex("status ").findAll(text).count())
+        assertTrue(text.trimEnd().endsWith("> after\nstatus after"))
+    }
+
+    @Test
+    fun keyboardOverAFreshShellKeepsThePromptInViewAndFollowsIt() = onMain {
+        val emulator = terminal.session.emulator
+        fun print(text: String) = text.toByteArray().let {
+            emulator.append(it, it.size)
+            terminalView.onScreenUpdated()
+        }
+        print("$ ")
+        toggleKeyboard(200)
+        assertEquals(0, terminalView.topRow)
+
+        repeat(emulator.mRows - 1) { print("output $it\r\n") }
+        assertEquals(emulator.mRows - terminalView.visibleRows, terminalView.topRow)
+
+        terminalView.scrollToBottom()
+        terminalView.setTopRow(2)
+        print("more")
+        assertEquals("a reader who panned up is left there", 2, terminalView.topRow)
+    }
+
+    @Test
+    fun fullScreenProgramsAreResizedToFitAboveTheKeyboard() {
+        onMain {
+            val rows = terminal.session.emulator.mRows
+            toggleKeyboard(200)
+            assertEquals(rows, terminal.session.emulator.mRows)
+            val enter = "\u001b[?1049h".toByteArray()
+            terminal.session.emulator.append(enter, enter.size)
+            terminalView.updateSize()
+            assertEquals(terminalView.visibleRows, terminal.session.emulator.mRows)
+            assertTrue(terminal.session.emulator.mRows < rows)
+            val leave = "\u001b[?1049l".toByteArray()
+            terminal.session.emulator.append(leave, leave.size)
+            terminalView.updateSize()
+            assertEquals(rows, terminal.session.emulator.mRows)
+        }
+    }
+
     private fun saveTerminalScreenshot(filename: String) {
         val bitmap = Bitmap.createBitmap(terminalView.width, terminalView.height, Bitmap.Config.ARGB_8888)
         try {

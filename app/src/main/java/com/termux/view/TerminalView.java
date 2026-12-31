@@ -78,6 +78,10 @@ public final class TerminalView extends View {
     /** HomeAttach: decoupled PC-size grid (0 = match phone viewport). */
     private int mFixedColumns = 0;
     private int mFixedRows = 0;
+    /** HomeAttach: height the soft keyboard takes from this view; see setKeyboardInset(). */
+    private int mKeyboardInsetPx = 0;
+    /** HomeAttach: which buffer the grid was last sized for; see updateSize(). */
+    private boolean mSizedForAlternateBuffer = false;
     /** HomeAttach: horizontal pan offset in pixels when fixed remote columns exceed view width. */
     float mLeftOffsetPx = 0f;
     private int mLastMaxTopRow = 0;
@@ -102,7 +106,7 @@ public final class TerminalView extends View {
     private void notifyHistoryScroll() {
         if (mHistoryScrollListener == null || mEmulator == null || mEmulator.isAlternateBufferActive()) return;
         int historyRows = mEmulator.getScreen().getActiveTranscriptRows();
-        int visibleRows = mFixedRows > 0 ? Math.min(mEmulator.mRows, getVisibleRows()) : mEmulator.mRows;
+        int visibleRows = getVisibleRows();
         if (mTopRow == mNotifiedHistoryTop && historyRows == mNotifiedHistoryCount
             && visibleRows == mNotifiedVisibleCount) return;
         mNotifiedHistoryTop = mTopRow;
@@ -111,21 +115,24 @@ public final class TerminalView extends View {
         mHistoryScrollListener.onHistoryScroll(mTopRow, historyRows, visibleRows);
     }
 
-    private int getVisibleRows() {
-        if (mRenderer == null || getHeight() <= 0) {
-            return mEmulator != null ? mEmulator.mRows : 1;
-        }
-        return Math.max(1, (getHeight() - mRenderer.mFontLineSpacingAndAscent) / mRenderer.mFontLineSpacing);
+    /** Rows of the grid that fit in the view: all of them, unless the grid is the taller one. */
+    public int getVisibleRows() {
+        int gridRows = mEmulator != null ? mEmulator.mRows : 1;
+        if (mRenderer == null || getHeight() <= 0) return gridRows;
+        int fittingRows = (getHeight() - mRenderer.mFontLineSpacingAndAscent) / mRenderer.mFontLineSpacing;
+        return Math.max(1, Math.min(gridRows, fittingRows));
     }
 
     /**
-     * Bottom-most (live edge) value for [mTopRow]. Always 0 when the emulator tracks the view
-     * height; positive in fixed-grid mode when the remote terminal has more rows than fit on the
-     * phone viewport so the live prompt at the bottom stays visible above the keyboard.
+     * Bottom-most (live edge) value for [mTopRow]. 0 when the whole grid fits in the view; positive
+     * when it does not - the keyboard covers part of it, or the PC's size is being kept - so the
+     * live prompt stays visible above the keyboard. Moves with the content; see GridViewport.
      */
-    private int getMaxTopRow() {
-        if (mFixedRows <= 0 || mEmulator == null) return 0;
-        return Math.max(0, mEmulator.mRows - getVisibleRows());
+    public int getMaxTopRow() {
+        if (mEmulator == null) return 0;
+        int visibleRows = getVisibleRows();
+        if (visibleRows >= mEmulator.mRows) return 0;
+        return GridViewport.liveTopRow(mEmulator.mRows, visibleRows, GridViewport.lastUsedRow(mEmulator));
     }
 
     private float getMaxLeftOffsetPx() {
@@ -167,6 +174,18 @@ public final class TerminalView extends View {
         updateSize();
         invalidate();
     }
+
+    /**
+     * HomeAttach: how much of this view's height the soft keyboard is currently taking, so the grid
+     * can keep the rows it has without the keyboard (see GridViewport for why it must).
+     *
+     * Only records it: the caller sets this in the same frame that changes the view's height, and
+     * sizing from the new inset and the old height would claim a grid that never existed.
+     */
+    public void setKeyboardInset(int insetPx) {
+        mKeyboardInsetPx = Math.max(0, insetPx);
+    }
+
     int[] mDefaultSelectors = new int[]{-1,-1,-1,-1};
 
     float mScaleFactor = 1.f;
@@ -650,7 +669,7 @@ public final class TerminalView extends View {
     @Override
     protected int computeVerticalScrollExtent() {
         if (mEmulator == null) return 1;
-        return mFixedRows > 0 ? Math.min(mEmulator.mRows, getVisibleRows()) : mEmulator.mRows;
+        return getVisibleRows();
     }
 
     @Override
@@ -699,8 +718,17 @@ public final class TerminalView extends View {
             }
         }
         if (mEmulator == null) return;
+        if (mKeyboardInsetPx > 0 && mEmulator.isAlternateBufferActive() != mSizedForAlternateBuffer) {
+            // A full-screen program started or ended under an open keyboard. Posted, because this
+            // runs from inside the output drain and a resize asks the host for a new picture.
+            mSizedForAlternateBuffer = mEmulator.isAlternateBufferActive();
+            post(this::updateSize);
+        }
         int previousTopRow = mTopRow;
         int maxTopRow = getMaxTopRow();
+        // The live edge moves with the content, so "at the bottom" is judged against where the edge
+        // was when the viewport last settled, not against where this output has just put it.
+        if (mTopRow >= mLastMaxTopRow && mTopRowOffsetPx == 0f && !isSelectingText()) mTopRow = maxTopRow;
         mLastMaxTopRow = maxTopRow;
 
         int rowsInHistory = mEmulator.getScreen().getActiveTranscriptRows();
@@ -813,11 +841,11 @@ public final class TerminalView extends View {
     public int[] getColumnAndRow(MotionEvent event, boolean relativeToScroll) {
         int column = (int) ((event.getX() + mLeftOffsetPx) / mRenderer.mFontWidth);
         // Content is drawn shifted up by the sub-row scroll offset; compensate when mapping
-        // into transcript rows (screen-relative rows keep raw view coordinates, except positive
-        // topRow offset in fixed-grid mode).
+        // into transcript rows (screen-relative rows keep raw view coordinates, except for a
+        // positive topRow, where the view starts part way down the screen).
         float y = event.getY() + (relativeToScroll ? mTopRowOffsetPx : 0f);
         int row = (int) ((y - mRenderer.mFontLineSpacingAndAscent) / mRenderer.mFontLineSpacing);
-        if (relativeToScroll || (mFixedRows > 0 && mTopRow > 0)) {
+        if (relativeToScroll || mTopRow > 0) {
             row += mTopRow;
         }
         return new int[] { column, row };
@@ -1341,7 +1369,12 @@ public final class TerminalView extends View {
 
         // Set to 80 and 24 if you want to enable vttest.
         int viewCols = Math.max(4, (int) (viewWidth / mRenderer.mFontWidth));
-        int viewRows = Math.max(4, (viewHeight - mRenderer.mFontLineSpacingAndAscent) / mRenderer.mFontLineSpacing);
+        // The keyboard covers the grid instead of shortening it; see GridViewport. The exception is a
+        // full-screen program, which has no scrollback to pan through: it is resized to fit above
+        // the keyboard, and the host is told, so both sides still agree on the rows.
+        mSizedForAlternateBuffer = mEmulator != null && mEmulator.isAlternateBufferActive();
+        int gridHeight = mSizedForAlternateBuffer ? viewHeight : viewHeight + mKeyboardInsetPx;
+        int viewRows = Math.max(4, (gridHeight - mRenderer.mFontLineSpacingAndAscent) / mRenderer.mFontLineSpacing);
         int targetCols = mFixedColumns > 0 ? mFixedColumns : viewCols;
         int targetRows = mFixedRows > 0 ? mFixedRows : viewRows;
 
@@ -1387,7 +1420,7 @@ public final class TerminalView extends View {
                 mTextSelectionCursorController.getSelectors(sel);
             }
 
-            int visibleRows = mFixedRows > 0 ? getVisibleRows() : mEmulator.mRows;
+            int visibleRows = getVisibleRows();
             mRenderer.render(mEmulator, canvas, mTopRow, mTopRowOffsetPx, mLeftOffsetPx, visibleRows, sel[0], sel[1], sel[2], sel[3]);
 
             // render the text selection handles
@@ -1400,7 +1433,7 @@ public final class TerminalView extends View {
     }
 
     private CharSequence getText() {
-        int visibleRows = mFixedRows > 0 ? getVisibleRows() : mEmulator.mRows;
+        int visibleRows = getVisibleRows();
         return mEmulator.getScreen().getSelectedText(0, mTopRow, mEmulator.mColumns, mTopRow + visibleRows);
     }
 

@@ -3,6 +3,7 @@ package com.homeattach.app.terminal
 import android.content.Context
 import android.util.Log
 import com.homeattach.app.data.HostConfig
+import com.homeattach.app.ssh.RemoteTerminalSize
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -51,6 +52,7 @@ object AttachedTerminal {
         sessionLabel: String,
         config: HostConfig,
         resizeRemotePty: Boolean = true,
+        hostSize: RemoteTerminalSize? = null,
     ): TerminalAttachment {
         val existing = reusable(sessionName, config)
         val attachment = if (existing != null) {
@@ -59,6 +61,8 @@ object AttachedTerminal {
         } else {
             admit(sessionName, sessionLabel, config, context, resizeRemotePty)
         }
+        // Before it takes the foreground, which is when it decides whether its picture still holds.
+        attachment.onHostSize(hostSize)
         makeCurrent(attachment)
         attachment.retryNow()
         TerminalService.start(context.applicationContext)

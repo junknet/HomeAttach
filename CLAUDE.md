@@ -77,6 +77,12 @@ Consequences that constrain edits:
   is exclusive per session on the host, so a backgrounded session claiming would resize the terminal
   the user is looking at. `AttachedTerminal.makeCurrent` does the handover explicitly in both
   directions.
+- The phone's grid and the remote pty must have the same rows *and* columns. Inline TUIs (codex) draw
+  by absolute row, so a phone with fewer rows paints them over themselves. The soft keyboard
+  therefore covers the grid and the view pans (`TerminalView.setKeyboardInset`, `GridViewport`); only
+  a full-screen program is resized for it, and then the host is told. When the PC has taken the size
+  back, the next thing the *user* does on the phone reclaims it with a fresh snapshot
+  (`TerminalAttachment.reclaimIfHostTookSize`) — never bytes the emulator sent by itself.
 - The reconnect loop lives in `TerminalMux` only. `AttachStatus.Connected` is reported on the
   session's READY frame, not on the channel coming up.
 - A coroutine cancel cannot interrupt a blocked socket read; closing the channel is what unblocks

@@ -88,6 +88,7 @@ import com.homeattach.app.R
 import com.homeattach.app.data.SettingsStore
 import com.homeattach.app.ssh.RemoteSession
 import com.homeattach.app.ssh.RemoteSessionFeed
+import com.homeattach.app.ssh.RemoteTerminalSize
 import com.homeattach.app.ssh.SessionsSnapshot
 import com.homeattach.app.terminal.AttachStatus
 import com.homeattach.app.terminal.FailureCause
@@ -152,6 +153,12 @@ fun TerminalScreen(
     // composition: leaving the app, or rotating, must cost neither a reconnect nor the scrollback.
     // Re-entering a session that is still attached reuses it as-is. Reconnects are the
     // attachment's own business - this screen only reports what it is doing.
+    val currentRemoteSession = sessions.firstOrNull { it.name == sessionName }
+    val hostSize = currentRemoteSession?.let { session ->
+        val cols = session.cols ?: 0
+        val rows = session.rows ?: 0
+        if (cols > 0 && rows > 0) RemoteTerminalSize(cols, rows) else null
+    }
     val attachment = remember(sessionName) {
         AttachedTerminal.open(
             context,
@@ -159,14 +166,15 @@ fun TerminalScreen(
             sessionLabel,
             settingsStore.load(),
             resizeRemotePty = settingsStore.loadResizeRemotePty(),
+            hostSize = hostSize,
         )
     }
+    LaunchedEffect(attachment, hostSize) { attachment.onHostSize(hostSize) }
     val remoteTerminalSession = attachment.terminal
     val status by attachment.status.collectAsState()
     val hasOutput by attachment.hasOutput.collectAsState()
     val historyState by attachment.historyState.collectAsState()
     val resizeRemotePty by attachment.resizeRemotePty.collectAsState()
-    val currentRemoteSession = sessions.firstOrNull { it.name == sessionName }
     val remoteFixedCols = if (!resizeRemotePty &&
         currentRemoteSession?.cols != null && currentRemoteSession.rows != null &&
         currentRemoteSession.cols > 0 && currentRemoteSession.rows > 0
@@ -272,6 +280,7 @@ fun TerminalScreen(
     LaunchedEffect(lifecycleOwner, attachment) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             attachment.retryNow()
+            attachment.onUserArrived()
         }
     }
     val composeDensity = LocalDensity.current
@@ -345,7 +354,8 @@ fun TerminalScreen(
 
     // IME show/hide is expressed as a discrete bottom padding jump (stored keyboard height,
     // flipped by imeVisible) instead of the animated imePadding() modifier: the terminal
-    // resizes exactly once per keyboard toggle, not on every animation frame.
+    // lays out exactly once per keyboard toggle, not on every animation frame. Its grid keeps the
+    // rows it has without the keyboard; see TerminalView.setKeyboardInset().
 
     LaunchedEffect(drawerState.currentValue, drawerState.targetValue, terminalView) {
         if (drawerState.currentValue != DrawerValue.Closed ||
@@ -367,7 +377,7 @@ fun TerminalScreen(
             android.graphics.Typeface.createFromAsset(context.assets, "fonts/sarasa_fixed_sc_regular.ttf")
         }.getOrDefault(android.graphics.Typeface.MONOSPACE)
     }
-    val terminalViewClient = remember {
+    val terminalViewClient = remember(attachment) {
         object : TerminalViewClient {
             override fun onScale(scale: Float): Float {
                 // Pinch-zoom: adjust font size, clamp, apply, persist. Return 1f to reset the
@@ -384,6 +394,7 @@ fun TerminalScreen(
                 // The load-bearing fix: a tap on the terminal raises the soft keyboard.
                 terminalView?.requestFocus()
                 terminalView?.showSoftKeyboard()
+                attachment.reclaimIfHostTookSize()
             }
             override fun shouldBackButtonBeMappedToEscape(): Boolean = false // Compose BackHandler owns back
             override fun shouldEnforceCharBasedInput(): Boolean = true
@@ -391,14 +402,20 @@ fun TerminalScreen(
             override fun isTerminalViewSelected(): Boolean = true
             override fun copyModeChanged(copyMode: Boolean) {}
             // Return false so the view's default path writes input to the session → SSH.
-            override fun onKeyDown(keyCode: Int, e: KeyEvent?, session: TerminalSession?): Boolean = false
+            override fun onKeyDown(keyCode: Int, e: KeyEvent?, session: TerminalSession?): Boolean {
+                if (e?.isSystem != true) attachment.reclaimIfHostTookSize()
+                return false
+            }
             override fun onKeyUp(keyCode: Int, e: KeyEvent?): Boolean = false
             override fun onLongPress(event: MotionEvent?): Boolean = false
             override fun readControlKey(): Boolean = false
             override fun readAltKey(): Boolean = false
             override fun readShiftKey(): Boolean = false
             override fun readFnKey(): Boolean = false
-            override fun onCodePoint(codePoint: Int, ctrlDown: Boolean, session: TerminalSession?): Boolean = false
+            override fun onCodePoint(codePoint: Int, ctrlDown: Boolean, session: TerminalSession?): Boolean {
+                attachment.reclaimIfHostTookSize()
+                return false
+            }
             override fun onEmulatorSet() {}
             // Debug builds surface the engine's IME traffic (commitText/composing calls) in
             // logcat — the only way to see what a voice keyboard actually sends. Release: silent.
@@ -550,6 +567,7 @@ fun TerminalScreen(
                                     view.setTerminalViewClient(terminalViewClient)
                                     view.setIsTerminalViewKeyLoggingEnabled(com.homeattach.app.BuildConfig.DEBUG)
                                     view.setImePreeditListener { preedit -> imePreedit = preedit }
+                                    view.setKeyboardInset(bottomPaddingPx)
                                     view.setRemoteFixedGrid(remoteFixedCols, remoteFixedRows)
                                     view.attachSession(remoteTerminalSession.session)
                                     // Termux setTextSize is pixels; set before first layout so
@@ -566,7 +584,10 @@ fun TerminalScreen(
                                         if (hasFocus) attachment.claimFocus(force = false)
                                     }
                                     remoteTerminalSession.onScreenUpdated = { view.onScreenUpdated() }
-                                    remoteTerminalSession.onUserInput = { view.scrollToBottom() }
+                                    remoteTerminalSession.onUserInput = {
+                                    view.scrollToBottom()
+                                    attachment.reclaimIfHostTookSize()
+                                }
                                     view.setHistoryScrollListener { topRow, historyRows, visibleRows ->
                                         attachment.onHistoryScroll(topRow, historyRows, visibleRows)
                                     }
@@ -574,13 +595,18 @@ fun TerminalScreen(
                                 }
                             },
                             update = { view ->
+                                // Before the layout that shortens the view, so both land together.
+                                view.setKeyboardInset(bottomPaddingPx)
                                 view.setRemoteFixedGrid(remoteFixedCols, remoteFixedRows)
                                 view.attachSession(remoteTerminalSession.session)
                                 view.setOnFocusChangeListener { _, hasFocus ->
                                     if (hasFocus) attachment.claimFocus(force = false)
                                 }
                                 remoteTerminalSession.onScreenUpdated = { view.onScreenUpdated() }
-                                remoteTerminalSession.onUserInput = { view.scrollToBottom() }
+                                remoteTerminalSession.onUserInput = {
+                                    view.scrollToBottom()
+                                    attachment.reclaimIfHostTookSize()
+                                }
                                 view.setHistoryScrollListener { topRow, historyRows, visibleRows ->
                                     attachment.onHistoryScroll(topRow, historyRows, visibleRows)
                                 }
